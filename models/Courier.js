@@ -1,7 +1,20 @@
+
 import mongoose from "mongoose";
 
 const courierSchema = new mongoose.Schema(
   {
+    /* =====================================================
+       USER ACCOUNT CONNECTION
+    ===================================================== */
+
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      unique: true,
+      index: true,
+    },
+
     /* =====================================================
        BASIC DETAILS
     ===================================================== */
@@ -141,6 +154,7 @@ const courierSchema = new mongoose.Schema(
         "rejected",
       ],
       default: "pending",
+      index: true,
     },
 
     verifiedAt: {
@@ -200,11 +214,29 @@ const courierSchema = new mongoose.Schema(
         "suspended",
       ],
       default: "offline",
+      index: true,
     },
 
     isActive: {
       type: Boolean,
       default: true,
+    },
+
+    /* =====================================================
+       DELIVERY WORKLOAD
+    ===================================================== */
+
+    activeDelivery: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Delivery",
+      default: null,
+    },
+
+    maxActiveDeliveries: {
+      type: Number,
+      default: 1,
+      min: 1,
+      max: 5,
     },
 
     /* =====================================================
@@ -217,7 +249,8 @@ const courierSchema = new mongoose.Schema(
     },
 
     /* =====================================================
-       LIVE LOCATION
+       LIVE LOCATION (GEOJSON)
+       Coordinates format: [longitude, latitude]
     ===================================================== */
 
     currentLocation: {
@@ -288,35 +321,29 @@ const courierSchema = new mongoose.Schema(
   }
 );
 
-
 /* =========================================================
-   GEO INDEX
+   INDEXES
 ========================================================= */
 
+// Geospatial queries for nearby courier discovery.
 courierSchema.index({
   currentLocation: "2dsphere",
 });
 
 
-/* =========================================================
-   VERIFICATION INDEX
-========================================================= */
-
+// Useful when searching for active couriers eligible for delivery.
 courierSchema.index({
   verificationStatus: 1,
-});
-
-
-courierSchema.index({
   status: 1,
+  isActive: 1,
 });
-
 
 /* =========================================================
    MODEL
 ========================================================= */
 
-export default mongoose.model(
-  "Courier",
-  courierSchema
-);
+const Courier =
+  mongoose.models.Courier ||
+  mongoose.model("Courier", courierSchema);
+
+export default Courier;

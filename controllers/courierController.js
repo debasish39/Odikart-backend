@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Courier from "../models/Courier.js";
 import Order from "../models/Order.js";
+import User from "../models/User.js";
 
 /* =========================================================
    CONFIG
@@ -37,41 +38,48 @@ const ACTIVE_DELIVERY_STATUSES = [
 ========================================================= */
 
 const COURIER_DEBUG =
-  String(process.env.COURIER_DEBUG ?? "true").toLowerCase() !== "false";
+  String(process.env.COURIER_DEBUG ?? "false").toLowerCase() === "true";
 
 const courierDebug = (label, data = {}) => {
   if (!COURIER_DEBUG) return;
 
-  console.log(`\n[COURIER DEBUG] ${label}`);
+  const sensitiveKeyPattern =
+    /aadhaar|aadhar|license|licence|document|token|password|secret|authorization|cookie|phone|mobile|email|latitude|longitude|\blat\b|\blng\b|\blon\b|location|coordinates|filepath|filename|url|otp|otpcode|reset/i;
+
+  const redactSensitiveData = (key, value) => {
+    if (sensitiveKeyPattern.test(key)) {
+      return value == null ? value : "[REDACTED]";
+    }
+
+    if (key === "buffer" || key === "stream") {
+      return "[FILE]";
+    }
+
+    return value;
+  };
+
+  console.log(`[COURIER DEBUG] ${label}`);
+
   try {
-    console.log(
-      JSON.stringify(
-        data,
-        (key, value) => {
-          if (
-            ["aadhaarNumber", "drivingLicenseNumber", "token", "password"].includes(
-              key
-            )
-          ) {
-            return value ? "[REDACTED]" : value;
-          }
-          if (key === "buffer" || key === "stream") return "[FILE]";
-          return value;
-        },
-        2
-      )
+    const safeData = JSON.stringify(
+      data,
+      redactSensitiveData,
+      2
     );
+
+    console.log(safeData ?? "[No debug data]");
   } catch {
-    console.log(data);
+    // Never print the original object on serialization failure.
+    console.log("[Debug data omitted - serialization failed]");
   }
 };
 
 const courierDebugError = (label, error) => {
-  console.error(`\n[COURIER DEBUG ERROR] ${label}`);
-  console.error("message:", error?.message);
-  console.error("name:", error?.name);
-  console.error("code:", error?.code);
-  if (error?.stack) console.error("stack:", error.stack);
+  // Avoid logging sensitive document values, upload URLs, or stack traces.
+  console.error(`[COURIER ERROR] ${label}`, {
+    name: error?.name,
+    code: error?.code,
+  });
 };
 
 /* =========================================================
@@ -113,7 +121,13 @@ const isAdmin = (req) => {
 };
 
 const isCourier = (req) => {
-  return req.user?.role === "courier";
+  return Boolean(req.courier?._id);
+};
+
+/* Resolve the courier profile through the authenticated User account. */
+const getAuthenticatedCourier = (req) => {
+  if (!req.user?._id || !isCourier(req)) return null;
+  return Courier.findOne({ userId: req.user._id });
 };
 
 const sendServerError = (
@@ -121,7 +135,6 @@ const sendServerError = (
   error,
   context
 ) => {
-  console.error(`${context}:`, error);
   courierDebugError(context, error);
 
   return res.status(500).json({
@@ -262,16 +275,7 @@ const sanitizeCourierForCustomer = (
         ? courier.phone
         : undefined,
 
-    currentLocation:
-      courier.currentLocation || null,
-
-    locationUpdatedAt:
-      courier.locationUpdatedAt ||
-      null,
-
-    isLocationSharing:
-      courier.isLocationSharing ===
-      true,
+    // Live location is omitted from public profiles; use authorized tracking only.
   };
 };
 
@@ -516,13 +520,8 @@ const getUploadedFileUrl = (file) => {
 
   courierDebug("FILE RECEIVED", {
     fieldname: file.fieldname,
-    originalname: file.originalname,
     mimetype: file.mimetype,
     size: file.size,
-    path: file.path,
-    location: file.location,
-    secure_url: file.secure_url,
-    url: file.url,
   });
 
   return (
@@ -533,6 +532,29 @@ const getUploadedFileUrl = (file) => {
     ""
   );
 };
+
+const MAX_COURIER_DOCUMENT_SIZE = 5 * 1024 * 1024; // 5 MB
+const ALLOWED_COURIER_DOCUMENT_MIME_TYPES = new Set([
+  "application/pdf",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+
+const validateCourierDocumentFile = (file) => {
+  if (!file) return null;
+  if (!ALLOWED_COURIER_DOCUMENT_MIME_TYPES.has(file.mimetype)) {
+    return "Documents must be PDF, JPG, PNG, or WEBP files";
+  }
+  if (!Number.isFinite(Number(file.size)) || file.size <= 0) {
+    return "Uploaded document is empty or invalid";
+  }
+  if (file.size > MAX_COURIER_DOCUMENT_SIZE) {
+    return "Each document must be 5 MB or smaller";
+  }
+  return null;
+};
+
 
 const buildCourierPayload = (body = {}, files = {}) => {
   const payload = {};
@@ -616,18 +638,7 @@ export const createCourier = async (req, res) => {
       role: req.user?.role,
       body: { ...req.body, aadhaarNumber: req.body?.aadhaarNumber ? "[REDACTED]" : "" ,
         drivingLicenseNumber: req.body?.drivingLicenseNumber ? "[REDACTED]" : "" },
-      files: Object.fromEntries(
-        Object.entries(req.files || {}).map(([key, value]) => [
-          key,
-          Array.isArray(value) ? value.map((f) => ({
-            originalname: f?.originalname,
-            mimetype: f?.mimetype,
-            size: f?.size,
-            path: f?.path,
-            location: f?.location,
-          })) : value,
-        ])
-      ),
+      fileKeys: Object.keys(req.files || {}),
     });
     if (!isAdmin(req)) {
       return res.status(403).json({
@@ -657,6 +668,31 @@ export const createCourier = async (req, res) => {
     }
 
     const vehicleType = body.vehicleType || "Bike";
+
+    // Courier profiles must be linked to an existing authenticated User.
+    const linkedUserId = body.userId;
+    if (!isValidObjectId(linkedUserId)) {
+      return res.status(400).json({
+        success: false,
+        message: "A valid userId for the courier account is required",
+      });
+    }
+
+    const linkedUser = await User.findById(linkedUserId).select("_id role");
+    if (!linkedUser) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier user account not found",
+      });
+    }
+
+    const existingCourier = await Courier.findOne({ userId: linkedUserId });
+    if (existingCourier) {
+      return res.status(409).json({
+        success: false,
+        message: "This user already has a courier profile",
+      });
+    }
 
     const aadhaarFile = files?.aadhaar?.[0];
     const drivingLicenseFile =
@@ -768,6 +804,8 @@ export const createCourier = async (req, res) => {
       status: payload.status,
       isActive: payload.isActive,
     });
+
+    payload.userId = linkedUser._id;
 
     const courier = await Courier.create(payload);
 
@@ -1379,17 +1417,22 @@ export const enableCourier =
         });
       }
 
-      /*
-        Use an atomic update instead of courier.save() so an
-        older courier document with missing required fields
-        cannot block a simple enable operation.
-      */
+      if (!isCourierVerified(courier)) {
+        return res.status(400).json({
+          success: false,
+          message: "Courier must be verified before activation",
+        });
+      }
+
+      /* Activation keeps the courier offline until they manually go online. */
       const updatedCourier =
         await Courier.findByIdAndUpdate(
           id,
           {
             $set: {
               isActive: true,
+              status: "offline",
+              isLocationSharing: false,
             },
           },
           {
@@ -1420,97 +1463,64 @@ export const enableCourier =
    ADMIN / COURIER
 ========================================================= */
 
-export const uploadCourierDocuments = async (
-  req,
-  res
-) => {
+export const uploadCourierDocuments = async (req, res) => {
   try {
-    courierDebug("DOCUMENT UPLOAD START", {
-      courierId: req.params?.id,
-      userId: req.user?._id,
-      role: req.user?.role,
-      vehicleType: req.body?.vehicleType,
-      aadhaarNumberProvided: Boolean(req.body?.aadhaarNumber),
-      drivingLicenseNumberProvided: Boolean(req.body?.drivingLicenseNumber),
-      fileKeys: Object.keys(req.files || {}),
-    });
     const { id } = req.params;
 
     if (!isValidObjectId(id)) {
-      return res.status(400).json({
+      return res.status(400).json({ success: false, message: "Invalid courier ID" });
+    }
+
+    // Controller-level authorization is defense in depth; route middleware must also protect this endpoint.
+    if (!isAdmin(req) && !isCourier(req)) {
+      return res.status(403).json({
         success: false,
-        message: "Invalid courier ID",
+        message: "Only admin or courier can upload documents",
       });
     }
 
-    const courier =
-      await Courier.findById(id);
-
+    const courier = await Courier.findById(id);
     if (!courier) {
-      return res.status(404).json({
-        success: false,
-        message: "Courier not found",
-      });
+      return res.status(404).json({ success: false, message: "Courier not found" });
     }
 
-    if (
-      !isAdmin(req) &&
-      !isCourier(req)
-    ) {
+    if (isCourier(req) && String(courier.userId) !== String(req.user?._id)) {
       return res.status(403).json({
         success: false,
-        message:
-          "Only admin or courier can upload documents",
+        message: "You can only upload your own documents",
       });
     }
 
-    if (
-      isCourier(req) &&
-      String(
-        req.user?.courierId ||
-        req.user?._id
-      ) !== String(courier._id)
-    ) {
-      return res.status(403).json({
-        success: false,
-        message:
-          "You can only upload your own documents",
-      });
+    const files = req.files || {};
+    const allowedFileFields = new Set(["aadhaar", "drivingLicense"]);
+    if (Object.keys(files).some((field) => !allowedFileFields.has(field))) {
+      return res.status(400).json({ success: false, message: "Unexpected document upload field" });
     }
 
-    const aadhaarFile =
-      req.files?.aadhaar?.[0];
+    const aadhaarFile = files.aadhaar?.[0];
+    const licenseFile = files.drivingLicense?.[0];
 
-    const licenseFile =
-      req.files?.drivingLicense?.[0];
+    const aadhaarFileError = validateCourierDocumentFile(aadhaarFile);
+    if (aadhaarFileError) {
+      return res.status(400).json({ success: false, message: aadhaarFileError });
+    }
+    const licenseFileError = validateCourierDocumentFile(licenseFile);
+    if (licenseFileError) {
+      return res.status(400).json({ success: false, message: licenseFileError });
+    }
 
-    const aadhaarNumber =
-      normalizeAadhaarNumber(
-        req.body?.aadhaarNumber
-      );
+    const aadhaarNumber = normalizeAadhaarNumber(req.body?.aadhaarNumber);
+    const licenseNumber = normalizeDrivingLicenseNumber(req.body?.drivingLicenseNumber);
 
-    if (
-      !aadhaarFile &&
-      !courier.documents?.aadhaar?.documentUrl
-    ) {
+    if (!aadhaarFile && !courier.documents?.aadhaar?.documentUrl) {
+      return res.status(400).json({ success: false, message: "Aadhaar card is required" });
+    }
+    if (aadhaarFile && aadhaarNumber.length !== 12) {
       return res.status(400).json({
         success: false,
-        message:
-          "Aadhaar card is required",
+        message: "Valid 12-digit Aadhaar number is required",
       });
     }
-
-    if (
-      aadhaarFile &&
-      aadhaarNumber.length !== 12
-    ) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Valid 12-digit Aadhaar number is required",
-      });
-    }
-
     if (
       courier.vehicleType !== "Cycle" &&
       !licenseFile &&
@@ -1518,56 +1528,40 @@ export const uploadCourierDocuments = async (
     ) {
       return res.status(400).json({
         success: false,
-        message:
-          "Driving Licence is required for this vehicle type",
+        message: "Driving Licence is required for this vehicle type",
       });
     }
-
-    if (
-      courier.vehicleType !== "Cycle" &&
-      licenseFile &&
-      !normalizeDrivingLicenseNumber(
-        req.body?.drivingLicenseNumber
-      )
-    ) {
+    if (courier.vehicleType !== "Cycle" && licenseFile && !licenseNumber) {
       return res.status(400).json({
         success: false,
-        message:
-          "Driving Licence number is required",
+        message: "Driving Licence number is required",
+      });
+    }
+    if (courier.vehicleType === "Cycle" && licenseFile) {
+      return res.status(400).json({
+        success: false,
+        message: "Driving Licence upload is not required for cycle couriers",
       });
     }
 
     if (aadhaarFile) {
-      const url =
-        getUploadedFileUrl(
-          aadhaarFile
-        );
-
-      if (!url) {
+      const aadhaarUrl = getUploadedFileUrl(aadhaarFile);
+      if (!aadhaarUrl) {
         return res.status(400).json({
           success: false,
-          message:
-            "Unable to save Aadhaar document",
+          message: "Unable to save Aadhaar document",
         });
       }
-
       courier.documents.aadhaar = {
-        ...(courier.documents?.aadhaar?.toObject?.() ||
-          courier.documents?.aadhaar ||
-          {}),
-        documentUrl: url,
-        documentNumber:
-          aadhaarNumber ||
-          courier.documents?.aadhaar?.documentNumber ||
-          "",
+        ...(courier.documents?.aadhaar?.toObject?.() || courier.documents?.aadhaar || {}),
+        documentUrl: aadhaarUrl,
+        documentNumber: aadhaarNumber,
         uploadedAt: new Date(),
         verified: false,
       };
     }
 
-    if (
-      courier.vehicleType === "Cycle"
-    ) {
+    if (courier.vehicleType === "Cycle") {
       courier.documents.drivingLicense = {
         documentUrl: "",
         documentNumber: "",
@@ -1575,36 +1569,25 @@ export const uploadCourierDocuments = async (
         verified: false,
       };
     } else if (licenseFile) {
-      const url =
-        getUploadedFileUrl(
-          licenseFile
-        );
-
-      if (!url) {
+      const licenseUrl = getUploadedFileUrl(licenseFile);
+      if (!licenseUrl) {
         return res.status(400).json({
           success: false,
-          message:
-            "Unable to save Driving Licence document",
+          message: "Unable to save Driving Licence document",
         });
       }
-
       courier.documents.drivingLicense = {
-        ...(courier.documents?.drivingLicense?.toObject?.() ||
-          courier.documents?.drivingLicense ||
-          {}),
-        documentUrl: url,
-        documentNumber:
-          normalizeDrivingLicenseNumber(
-            req.body?.drivingLicenseNumber
-          ),
+        ...(courier.documents?.drivingLicense?.toObject?.() || courier.documents?.drivingLicense || {}),
+        documentUrl: licenseUrl,
+        documentNumber: licenseNumber,
         uploadedAt: new Date(),
         verified: false,
       };
     }
 
-    courier.verificationStatus =
-      "under_review";
 
+    // Resubmitted documents always require fresh admin review and disable courier activity.
+    courier.verificationStatus = "under_review";
     courier.rejectionReason = "";
     courier.rejectedAt = null;
     courier.rejectedBy = null;
@@ -1615,21 +1598,14 @@ export const uploadCourierDocuments = async (
 
     await courier.save();
 
+
     return res.status(200).json({
       success: true,
-      message:
-        "Documents uploaded successfully. Courier verification is under review.",
-      courier:
-        sanitizeCourier(
-          courier
-        ),
+      message: "Documents uploaded successfully. Courier verification is under review.",
+      courier: sanitizeCourier(courier),
     });
   } catch (error) {
-    return sendServerError(
-      res,
-      error,
-      "Upload Courier Documents Error"
-    );
+    return sendServerError(res, error, "Upload Courier Documents Error");
   }
 };
 
@@ -2074,6 +2050,13 @@ export const resubmitCourierVerification =
         });
       }
 
+      if (!isAdmin(req) && (!isCourier(req) || String(courier.userId) !== String(req.user?._id))) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only resubmit your own verification",
+        });
+      }
+
       if (
         !hasAadhaar(courier)
       ) {
@@ -2153,7 +2136,6 @@ export const setCourierAvailable =
     try {
       courierDebug("SET AVAILABLE START", {
         userId: req.user?._id,
-        courierId: req.user?.courierId,
       });
       if (!isCourier(req)) {
         return res.status(403).json({
@@ -2163,26 +2145,7 @@ export const setCourierAvailable =
         });
       }
 
-      const courierId =
-        req.user?.courierId ||
-        req.user?._id;
-
-      if (
-        !isValidObjectId(
-          courierId
-        )
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid courier account",
-        });
-      }
-
-      const courier =
-        await Courier.findById(
-          courierId
-        );
+      const courier = await getAuthenticatedCourier(req);
 
       if (!courier) {
         return res.status(404).json({
@@ -2251,331 +2214,225 @@ export const setCourierAvailable =
    COURIER ONLY
 ========================================================= */
 
-export const setCourierOffline =
-  async (req, res) => {
-    try {
-      if (!isCourier(req)) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Courier access only",
-        });
-      }
-
-      const courierId =
-        req.user?.courierId ||
-        req.user?._id;
-
-      const courier =
-        await Courier.findById(
-          courierId
-        );
-
-      if (!courier) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "Courier not found",
-        });
-      }
-
-      courier.status =
-        "offline";
-
-      courier.isLocationSharing =
-        false;
-
-      await courier.save();
-
-      return res.status(200).json({
-        success: true,
-        message:
-          "Courier is now offline",
+export const setCourierOffline = async (req, res) => {
+  try {
+    if (!isCourier(req)) {
+      return res.status(403).json({
+        success: false,
+        message: "Courier access only",
       });
-    } catch (error) {
-      return sendServerError(
-        res,
-        error,
-        "Set Courier Offline Error"
-      );
     }
-  };
+
+    const courier = await getAuthenticatedCourier(req);
+
+    if (!courier) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier not found",
+      });
+    }
+
+    // Prevent going offline during an active delivery
+    const activeOrder = await Order.findOne({
+      "shipping.courier": courier._id,
+      status: { $in: ACTIVE_DELIVERY_STATUSES },
+    }).select("_id status");
+
+    if (activeOrder) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "You cannot go offline while you have an active delivery.",
+        activeDelivery: {
+          orderId: activeOrder._id,
+          status: activeOrder.status,
+        },
+      });
+    }
+
+    // No active deliveries — safely go offline
+    courier.status = "offline";
+    courier.isLocationSharing = false;
+
+    await courier.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Courier is now offline",
+    });
+  } catch (error) {
+    return sendServerError(
+      res,
+      error,
+      "Set Courier Offline Error"
+    );
+  }
+};
 
 /* =========================================================
    UPDATE COURIER LOCATION
    COURIER ONLY
 ========================================================= */
 
-export const updateCourierLocation =
-  async (req, res) => {
-    try {
-      courierDebug("LOCATION UPDATE START", {
-        userId: req.user?._id,
-        courierId: req.user?.courierId,
-        latitude: req.body?.latitude,
-        longitude: req.body?.longitude,
+export const updateCourierLocation = async (req, res) => {
+  try {
+    if (!isCourier(req)) {
+      return res.status(403).json({
+        success: false,
+        message: "Courier access required.",
       });
-      if (!isCourier(req)) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Courier access only",
-        });
-      }
-
-      const courierId =
-        req.user?.courierId ||
-        req.user?._id;
-
-      const {
-        latitude,
-        longitude,
-      } = req.body;
-
-      const lat =
-        Number(latitude);
-
-      const lng =
-        Number(longitude);
-
-      if (
-        !Number.isFinite(lat) ||
-        !Number.isFinite(lng)
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Valid latitude and longitude are required",
-        });
-      }
-
-      if (
-        lat < -90 ||
-        lat > 90
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid latitude",
-        });
-      }
-
-      if (
-        lng < -180 ||
-        lng > 180
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid longitude",
-        });
-      }
-
-      const courier =
-        await Courier.findById(
-          courierId
-        );
-
-      if (!courier) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "Courier not found",
-        });
-      }
-
-      if (
-        !isCourierVerified(
-          courier
-        )
-      ) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Only verified couriers can share location",
-        });
-      }
-
-      if (
-        !courier.isLocationSharing
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Location sharing is not active",
-        });
-      }
-
-      courier.currentLocation = {
-        type: "Point",
-        coordinates: [
-          lng,
-          lat,
-        ],
-      };
-
-      courier.locationUpdatedAt =
-        new Date();
-
-      await courier.save();
-
-      /*
-        Send real-time location
-        through Socket.IO.
-      */
-
-      const io =
-        req.app.get("io");
-
-      if (io) {
-        io.to(
-          `courier:${courier._id}`
-        ).emit(
-          "courier-location-updated",
-          {
-            courierId:
-              courier._id,
-
-            latitude: lat,
-
-            longitude: lng,
-
-            updatedAt:
-              courier.locationUpdatedAt,
-          }
-        );
-
-        /*
-          Find active delivery and
-          notify customer room.
-        */
-
-        const activeOrder =
-          await Order.findOne({
-            "shipping.courier":
-              courier._id,
-
-            status: {
-              $in:
-                ACTIVE_DELIVERY_STATUSES,
-            },
-          }).select("_id");
-
-        if (activeOrder) {
-          io.to(
-            `order:${activeOrder._id}`
-          ).emit(
-            "courier-location-updated",
-            {
-              courierId:
-                courier._id,
-
-              latitude: lat,
-
-              longitude: lng,
-
-              updatedAt:
-                courier.locationUpdatedAt,
-            }
-          );
-        }
-      }
-
-      return res.status(200).json({
-        success: true,
-        message:
-          "Courier location updated",
-        location: {
-          latitude: lat,
-          longitude: lng,
-          updatedAt:
-            courier.locationUpdatedAt,
-        },
-      });
-    } catch (error) {
-      return sendServerError(
-        res,
-        error,
-        "Update Courier Location Error"
-      );
     }
-  };
+
+    const courier = await getAuthenticatedCourier(req);
+
+    if (!courier) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier profile not found.",
+      });
+    }
+
+    if (courier.verificationStatus !== "verified") {
+      return res.status(403).json({
+        success: false,
+        message: "Courier verification required.",
+      });
+    }
+
+    if (!courier.isActive || courier.status === "suspended") {
+      return res.status(403).json({
+        success: false,
+        message: "Courier account is inactive or suspended.",
+      });
+    }
+
+    if (!courier.isLocationSharing) {
+      return res.status(403).json({
+        success: false,
+        message: "Location sharing is disabled.",
+      });
+    }
+
+    const latitude = Number(req.body.latitude);
+    const longitude = Number(req.body.longitude);
+
+    if (
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude) ||
+      latitude < -90 ||
+      latitude > 90 ||
+      longitude < -180 ||
+      longitude > 180
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid latitude or longitude.",
+      });
+    }
+
+    courier.currentLocation = {
+      type: "Point",
+      coordinates: [longitude, latitude],
+    };
+
+    courier.locationUpdatedAt = new Date();
+
+    await courier.save();
+
+    // Notify only the courier's own room here.
+    const io = req.app.get("io");
+
+    if (io) {
+      io.to(`courier:${courier._id}`).emit("courier-location-updated", {
+        courierId: courier._id,
+        location: courier.currentLocation,
+        updatedAt: courier.locationUpdatedAt,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Location updated successfully.",
+    });
+  } catch (error) {
+    console.error("[COURIER ERROR] Update courier location", {
+  name: error?.name,
+  code: error?.code,
+});
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update courier location.",
+    });
+  }
+};
 
 /* =========================================================
    START LOCATION SHARING
    COURIER ONLY
 ========================================================= */
 
-export const startLocationSharing =
-  async (req, res) => {
-    try {
-      if (!isCourier(req)) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Courier access only",
-        });
-      }
-
-      const courierId =
-        req.user?.courierId ||
-        req.user?._id;
-
-      const courier =
-        await Courier.findById(
-          courierId
-        );
-
-      if (!courier) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "Courier not found",
-        });
-      }
-
-      if (
-        !isCourierVerified(
-          courier
-        )
-      ) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Courier must be verified before sharing location",
-        });
-      }
-
-      if (!courier.isActive) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Courier account is inactive",
-        });
-      }
-
-      courier.isLocationSharing =
-        true;
-
-      courier.locationUpdatedAt =
-        new Date();
-
-      await courier.save();
-
-      return res.status(200).json({
-        success: true,
-        message:
-          "Location sharing started",
+export const startLocationSharing = async (req, res) => {
+  try {
+    if (!isCourier(req)) {
+      return res.status(403).json({
+        success: false,
+        message: "Courier access required.",
       });
-    } catch (error) {
-      return sendServerError(
-        res,
-        error,
-        "Start Location Sharing Error"
-      );
     }
-  };
 
+    const courier = await getAuthenticatedCourier(req);
+
+    if (!courier) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier profile not found.",
+      });
+    }
+
+    if (courier.verificationStatus !== "verified") {
+      return res.status(403).json({
+        success: false,
+        message: "Your courier account is not verified.",
+      });
+    }
+
+    if (!courier.isActive) {
+      return res.status(403).json({
+        success: false,
+        message: "Your courier account is inactive.",
+      });
+    }
+
+    if (courier.status === "suspended") {
+      return res.status(403).json({
+        success: false,
+        message: "Suspended couriers cannot share location.",
+      });
+    }
+
+    courier.isLocationSharing = true;
+    courier.locationUpdatedAt = new Date();
+
+    await courier.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Location sharing started successfully.",
+      courier: sanitizeCourier(courier),
+    });
+  } catch (error) {
+  console.error("[COURIER ERROR] Start location sharing", {
+  name: error?.name,
+  code: error?.code,
+});
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to start location sharing.",
+    });
+  }
+};
 /* =========================================================
    STOP LOCATION SHARING
    COURIER ONLY
@@ -2592,14 +2449,7 @@ export const stopLocationSharing =
         });
       }
 
-      const courierId =
-        req.user?.courierId ||
-        req.user?._id;
-
-      const courier =
-        await Courier.findById(
-          courierId
-        );
+      const courier = await getAuthenticatedCourier(req);
 
       if (!courier) {
         return res.status(404).json({
@@ -2636,6 +2486,14 @@ export const stopLocationSharing =
 export const getCourierLocation =
   async (req, res) => {
     try {
+      // Until order/customer ownership authorization is implemented, deny public access.
+      if (!isAdmin(req)) {
+        return res.status(403).json({
+          success: false,
+          message: "Courier location access is restricted",
+        });
+      }
+
       const { courierId } =
         req.params;
 
@@ -2916,95 +2774,70 @@ export const reactivateCourier =
    CHECK WHETHER COURIER CAN RECEIVE ORDER
 ========================================================= */
 
-export const canCourierReceiveOrder =
-  async (req, res) => {
-    try {
-      if (!isAdmin(req)) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Admin access only",
-        });
-      }
-
-      const { id } =
-        req.params;
-
-      if (
-        !isValidObjectId(id)
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid courier ID",
-        });
-      }
-
-      const courier =
-        await Courier.findById(id);
-
-      if (!courier) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "Courier not found",
-        });
-      }
-
-      const verified =
-        isCourierVerified(
-          courier
-        );
-
-      const available =
-        courier.status ===
-        "available";
-
-      const active =
-        courier.isActive === true;
-
-      const allowed =
-        verified &&
-        available &&
-        active;
-
-      return res.status(200).json({
-        success: true,
-
-        allowed,
-
-        reason: allowed
-          ? "Courier can receive orders"
-          : !verified
-          ? "Courier is not verified"
-          : !active
-          ? "Courier is inactive"
-          : "Courier is not available",
-
-        courier: {
-          id:
-            courier._id,
-
-          verificationStatus:
-            courier.verificationStatus,
-
-          status:
-            courier.status,
-
-          isActive:
-            courier.isActive,
-
-          documentsVerified:
-            isDocumentsVerified(
-              courier
-            ),
-        },
+export const canCourierReceiveOrder = async (req, res) => {
+  try {
+    if (req.user?.role !== "admin") {
+      return res.status(403).json({
+        success: false,
+        message: "Admin access denied.",
       });
-    } catch (error) {
-      return sendServerError(
-        res,
-        error,
-        "Check Courier Eligibility Error"
-      );
     }
-  };
+
+    const { id } = req.params;
+
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid courier ID.",
+      });
+    }
+
+    const courier = await Courier.findById(id);
+
+    if (!courier) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier not found.",
+      });
+    }
+
+    let eligible = true;
+    let reason = "Courier is eligible to receive deliveries.";
+
+    if (courier.verificationStatus !== "verified") {
+      eligible = false;
+      reason = "Courier verification is not completed.";
+    } else if (!courier.isActive) {
+      eligible = false;
+      reason = "Courier account is inactive.";
+    } else if (courier.status === "suspended") {
+      eligible = false;
+      reason = "Courier account is suspended.";
+    } else if (courier.status !== "available") {
+      eligible = false;
+      reason = "Courier is not currently available.";
+    }
+
+    return res.status(200).json({
+      success: true,
+      eligible,
+      reason,
+      courier: {
+        _id: courier._id,
+        name: courier.name,
+        status: courier.status,
+        verificationStatus: courier.verificationStatus,
+        isActive: courier.isActive,
+      },
+    });
+  } catch (error) {
+ console.error("[COURIER ERROR] Courier eligibility check", {
+  name: error?.name,
+  code: error?.code,
+});
+    return res.status(500).json({
+      success: false,
+      message: "Failed to check courier eligibility.",
+    });
+  }
+};

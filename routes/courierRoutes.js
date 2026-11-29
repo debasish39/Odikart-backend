@@ -1,3 +1,4 @@
+// routes/courierRoutes.js
 import express from "express";
 
 import {
@@ -7,476 +8,99 @@ import {
   updateCourier,
   deleteCourier,
   enableCourier,
-
   uploadCourierDocuments,
   getCourierVerification,
   verifyCourier,
   rejectCourier,
   resubmitCourierVerification,
-
   setCourierAvailable,
   setCourierOffline,
-
   updateCourierLocation,
   startLocationSharing,
   stopLocationSharing,
   getCourierLocation,
-
   getVerificationQueue,
-
   suspendCourier,
   reactivateCourier,
-
   canCourierReceiveOrder,
 } from "../controllers/courierController.js";
 
 import {
-  authMiddleware,
-} from "../middleware/authMiddleware.js";
+  applyAsCourier,
+  getMyCourierApplication,
+} from "../controllers/courierOnboardingController.js";
 
-import authorizeRoles from "../middleware/roleMiddleware.js";
 
-import upload from "../middleware/uploadMiddleware.js";
+import { authMiddleware, protectAdmin } from "../middleware/authMiddleware.js";
+
+import {
+  courierProfileAuth,
+  verifiedCourierAuth,
+  requireOwnCourierId,
+} from "../middleware/courierAuthMiddleware.js";
+
+
+// Dedicated courier upload pipeline: memory staging, signature validation,
+// strict field/size limits, then upload to Cloudinary.
+import courierUpload from "../middleware/courierUploadMiddleware.js";
+
 
 const router = express.Router();
 
-/* =========================================================
-   DEBUG MULTER UPLOAD
-========================================================= */
 
-const courierUpload = (req, res, next) => {
-  console.log("\n");
-  console.log("=================================================");
-  console.log("[COURIER UPLOAD DEBUG] MULTER START");
-  console.log("=================================================");
-
-  console.log("[COURIER UPLOAD DEBUG] Content-Type:");
-  console.log(req.headers["content-type"]);
-
-  console.log("[COURIER UPLOAD DEBUG] Content-Length:");
-  console.log(req.headers["content-length"]);
-
-  console.log("[COURIER UPLOAD DEBUG] Before Multer body:");
-  console.log(req.body);
-
-  console.log("[COURIER UPLOAD DEBUG] Before Multer files:");
-  console.log(req.files);
-
-  upload.fields([
-    {
-      name: "photo",
-      maxCount: 1,
-    },
-    {
-      name: "aadhaar",
-      maxCount: 1,
-    },
-    {
-      name: "drivingLicense",
-      maxCount: 1,
-    },
-  ])(req, res, (error) => {
-    if (error) {
-      console.error("\n");
-      console.error("=================================================");
-      console.error("[COURIER UPLOAD DEBUG] MULTER ERROR");
-      console.error("=================================================");
-
-      console.error("Error name:", error.name);
-      console.error("Error message:", error.message);
-      console.error("Error code:", error.code);
-      console.error("Full error:", error);
-
-      return res.status(400).json({
-        success: false,
-        message:
-          error.message ||
-          "Courier file upload failed",
-        uploadError: true,
-        errorCode: error.code || null,
-      });
-    }
-
-    console.log("\n");
-    console.log("=================================================");
-    console.log("[COURIER UPLOAD DEBUG] MULTER COMPLETE");
-    console.log("=================================================");
-
-    console.log("[COURIER UPLOAD DEBUG] Body:");
-    console.log(req.body);
-
-    console.log("[COURIER UPLOAD DEBUG] Files:");
-
-    if (!req.files) {
-      console.log("NO FILE OBJECT");
-    } else {
-      console.log(
-        Object.keys(req.files)
-      );
-
-      Object.entries(req.files).forEach(
-        ([fieldName, files]) => {
-          console.log(
-            `\n[COURIER UPLOAD DEBUG] Field: ${fieldName}`
-          );
-
-          console.log(
-            "Count:",
-            files?.length || 0
-          );
-
-          files?.forEach((file, index) => {
-            console.log(
-              `File ${index + 1}:`
-            );
-
-            console.log({
-              fieldname: file.fieldname,
-              originalname: file.originalname,
-              encoding: file.encoding,
-              mimetype: file.mimetype,
-              size: file.size,
-              destination: file.destination,
-              filename: file.filename,
-              path: file.path,
-              location: file.location,
-              secure_url: file.secure_url,
-            });
-          });
-        }
-      );
-    }
-
-    console.log("\n");
-    console.log(
-      "[COURIER UPLOAD DEBUG] Passing request to controller..."
-    );
-
-    next();
-  });
-};
-
-/* =========================================================
-   ADMIN COURIER MANAGEMENT
-========================================================= */
+/* ================= COURIER ONBOARDING ================= */
+router.post("/apply", authMiddleware, applyAsCourier);
+router.get("/my-application", authMiddleware, getMyCourierApplication);
 
 
-/* =========================================================
-   CREATE COURIER
-========================================================= */
-
-router.post(
-  "/",
-  authMiddleware,
-  authorizeRoles("admin"),
-  courierUpload,
-  createCourier
-);
+/* ================= ADMIN MANAGEMENT ================= */
+router.post("/", protectAdmin, courierUpload, createCourier);
+router.get("/", protectAdmin, getCouriers);
+router.get("/verification/queue", protectAdmin, getVerificationQueue);
 
 
-/* =========================================================
-   GET ALL COURIERS
-========================================================= */
-
-router.get(
-  "/",
-  authMiddleware,
-  authorizeRoles(
-    "admin",
-    "user",
-    "seller"
-  ),
-  getCouriers
-);
-
-
-/* =========================================================
-   VERIFICATION QUEUE
-   IMPORTANT:
-   THIS MUST COME BEFORE /:id
-========================================================= */
-
-router.get(
-  "/verification/queue",
-  authMiddleware,
-  authorizeRoles("admin"),
-  getVerificationQueue
-);
-
-
-/* =========================================================
-   GET SINGLE COURIER
-========================================================= */
-
-router.get(
-  "/:id",
-  authMiddleware,
-  authorizeRoles(
-    "admin",
-    "user",
-    "seller"
-  ),
-  getCourierById
-);
-
-
-/* =========================================================
-   UPDATE COURIER
-========================================================= */
-
-router.put(
-  "/:id",
-  authMiddleware,
-  authorizeRoles("admin"),
-  courierUpload,
-  updateCourier
-);
-
-
-/* =========================================================
-   DISABLE COURIER
-========================================================= */
-
-router.delete(
-  "/:id",
-  authMiddleware,
-  authorizeRoles("admin"),
-  deleteCourier
-);
-
-
-/* =========================================================
-   ENABLE COURIER
-========================================================= */
-
-router.put(
-  "/:id/enable",
-  authMiddleware,
-  authorizeRoles("admin"),
-  enableCourier
-);
-
-
-/* =========================================================
-   VERIFICATION
-========================================================= */
-
-
-/*
-  Upload verification documents.
-
-  Fields:
-
-  aadhaar
-  drivingLicense
-
-  Cycle:
-    Aadhaar required
-    Driving Licence NOT required
-*/
-
+/* ================= DOCUMENT MANAGEMENT ================= */
 router.post(
   "/:id/documents",
-  authMiddleware,
-  authorizeRoles(
-    "admin",
-    "courier"
-  ),
+  courierProfileAuth,
+  requireOwnCourierId,
   courierUpload,
-  uploadCourierDocuments
+  uploadCourierDocuments,
 );
-
-
-/*
-  Get verification details.
-*/
-
-router.get(
-  "/:id/verification",
-  authMiddleware,
-  authorizeRoles("admin"),
-  getCourierVerification
-);
-
-
-/*
-  Approve courier.
-*/
-
-router.put(
-  "/:id/verify",
-  authMiddleware,
-  authorizeRoles("admin"),
-  verifyCourier
-);
-
-
-/*
-  Reject courier.
-*/
-
-router.put(
-  "/:id/reject",
-  authMiddleware,
-  authorizeRoles("admin"),
-  rejectCourier
-);
-
-
-/*
-  Resubmit verification.
-*/
 
 router.put(
   "/:id/resubmit-verification",
-  authMiddleware,
-  authorizeRoles(
-    "admin",
-    "courier"
-  ),
+  courierProfileAuth,
+  requireOwnCourierId,
   courierUpload,
-  resubmitCourierVerification
+  resubmitCourierVerification,
 );
 
-
-/* =========================================================
-   COURIER AVAILABILITY
-========================================================= */
-
-
-/*
-  Courier goes online.
-*/
-
-router.put(
-  "/availability/online",
-  authMiddleware,
-  authorizeRoles("courier"),
-  setCourierAvailable
-);
+router.get("/:id/verification", protectAdmin, getCourierVerification);
+router.put("/:id/verify", protectAdmin, verifyCourier);
+router.put("/:id/reject", protectAdmin, rejectCourier);
 
 
-/*
-  Courier goes offline.
-*/
-
-router.put(
-  "/availability/offline",
-  authMiddleware,
-  authorizeRoles("courier"),
-  setCourierOffline
-);
+/* ================= COURIER AVAILABILITY ================= */
+router.put("/availability/online", verifiedCourierAuth, setCourierAvailable);
+router.put("/availability/offline", verifiedCourierAuth, setCourierOffline);
 
 
-/* =========================================================
-   LIVE LOCATION
-========================================================= */
+/* ================= LIVE LOCATION ================= */
+router.put("/location", verifiedCourierAuth, updateCourierLocation);
+router.put("/location/start", verifiedCourierAuth, startLocationSharing);
+router.put("/location/stop", verifiedCourierAuth, stopLocationSharing);
+router.get("/:courierId/location", authMiddleware, getCourierLocation);
 
 
-/*
-  Update GPS location.
+/* ================= ADMIN COURIER CONTROL ================= */
+router.put("/:id/suspend", protectAdmin, suspendCourier);
+router.put("/:id/reactivate", protectAdmin, reactivateCourier);
+router.put("/:id/enable", protectAdmin, enableCourier);
+router.delete("/:id", protectAdmin, deleteCourier);
+router.put("/:id", protectAdmin, courierUpload, updateCourier);
+router.get("/:id", protectAdmin, getCourierById);
+router.get("/:id/order-eligibility", protectAdmin, canCourierReceiveOrder);
 
-  Body:
-
-  {
-    "latitude": 19.3150,
-    "longitude": 84.7941
-  }
-*/
-
-router.put(
-  "/location",
-  authMiddleware,
-  authorizeRoles("courier"),
-  updateCourierLocation
-);
-
-
-/*
-  Start location sharing.
-*/
-
-router.put(
-  "/location/start",
-  authMiddleware,
-  authorizeRoles("courier"),
-  startLocationSharing
-);
-
-
-/*
-  Stop location sharing.
-*/
-
-router.put(
-  "/location/stop",
-  authMiddleware,
-  authorizeRoles("courier"),
-  stopLocationSharing
-);
-
-
-/*
-  Get courier location.
-
-  Customer / Seller / Admin
-*/
-
-router.get(
-  "/:courierId/location",
-  authMiddleware,
-  authorizeRoles(
-    "user",
-    "seller",
-    "admin"
-  ),
-  getCourierLocation
-);
-
-
-/* =========================================================
-   ADMIN COURIER CONTROL
-========================================================= */
-
-
-/*
-  Suspend courier.
-*/
-
-router.put(
-  "/:id/suspend",
-  authMiddleware,
-  authorizeRoles("admin"),
-  suspendCourier
-);
-
-
-/*
-  Reactivate courier.
-*/
-
-router.put(
-  "/:id/reactivate",
-  authMiddleware,
-  authorizeRoles("admin"),
-  reactivateCourier
-);
-
-
-/*
-  Check order eligibility.
-*/
-
-router.get(
-  "/:id/order-eligibility",
-  authMiddleware,
-  authorizeRoles("admin"),
-  canCourierReceiveOrder
-);
-
-
-/* =========================================================
-   EXPORT
-========================================================= */
 
 export default router;

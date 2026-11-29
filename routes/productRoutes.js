@@ -571,6 +571,10 @@ router.get(
    UPDATE PRODUCT
 ===================================================== */
 
+/* =====================================================
+   UPDATE PRODUCT
+===================================================== */
+
 router.put(
   "/:id",
 
@@ -580,6 +584,11 @@ router.put(
     "seller",
     "admin"
   ),
+
+  upload.fields([
+    { name: "images", maxCount: 10 },
+    { name: "videos", maxCount: 5 },
+  ]),
 
   updateProduct
 );

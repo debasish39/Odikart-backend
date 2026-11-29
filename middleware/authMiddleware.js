@@ -1,178 +1,61 @@
 
 import jwt from "jsonwebtoken";
-
 import User from "../models/User.js";
 
-/* =====================================
-   AUTH MIDDLEWARE
-===================================== */
+export const authMiddleware = async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization;
 
-export const authMiddleware =
-  async (
+    if (!authHeader?.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
 
-    req,
-    res,
-    next
+    const token = authHeader.slice(7).trim();
 
-  ) => {
+    if (!token || !process.env.JWT_SECRET) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid authentication",
+      });
+    }
 
-    try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
-      console.log(
-        "\n========== AUTH MIDDLEWARE =========="
-      );
+    if (!decoded?.id) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid authentication token",
+      });
+    }
 
-      let token;
+    const user = await User.findById(decoded.id).select("-password -otp -resetPasswordOTP");
 
-      /* =====================================
-         HEADERS
-      ===================================== */
+    if (!user || user.isBlocked || user.isDeleted) {
+      return res.status(401).json({
+        success: false,
+        message: "Account unavailable",
+      });
+    }
 
-      console.log(
-        "Authorization Header:",
-        req.headers.authorization
-      );
+    req.user = user;
 
-      /* =====================================
-         GET TOKEN
-      ===================================== */
+    return next();
+  } catch (error) {
+    // Never log tokens, secrets, or full user objects.
+    console.error("Authentication error:", error.name);
 
-   if (
-  req.headers.authorization &&
-  req.headers.authorization.startsWith("Bearer ")
-) {
+    return res.status(401).json({
+      success: false,
+      message: "Invalid or expired authentication token",
+    });
+  }
+};
 
-  token = req.headers.authorization.split(" ")[1];
-
-} 
-      /* =====================================
-         TOKEN CONSOLE
-      ===================================== */
-
-      console.log(
-        "Extracted Token:",
-        token
-      );
-
-      /* =====================================
-         NO TOKEN
-      ===================================== */
-
-      if (!token) {
-
-        console.log(
-          "❌ No token provided"
-        );
-
-        return res.status(401).json({
-
-          success: false,
-
-          message:
-            "No token provided",
-
-        });
-
-      }
-
-      /* =====================================
-         VERIFY TOKEN
-      ===================================== */
-
-      const decoded =
-        jwt.verify(
-
-          token,
-
-          process.env.JWT_SECRET
-
-        );
-
-      console.log(
-        "✅ Decoded JWT:",
-        decoded
-      );
-
-      /* =====================================
-         FIND USER
-      ===================================== */
-
-      const user =
-        await User.findById(
-
-          decoded.id
-
-        ).select("-password");
-
-      console.log(
-        "✅ Found User:",
-        user
-      );
-
-      /* =====================================
-         USER NOT FOUND
-      ===================================== */
-
-      if (!user) {
-
-        console.log(
-          "❌ User not found in DB"
-        );
-
-        return res.status(404).json({
-
-          success: false,
-
-          message:
-            "User not found",
-
-        });
-
-      }
-
-      /* =====================================
-         ATTACH USER
-      ===================================== */
-
-      req.user = user;
-
-      console.log(
-        "✅ req.user attached"
-      );
-
-      console.log(
-        "====================================\n"
-      );
-
-      next();
-
-    } catch (error) {
-
-  console.error("\n❌ AUTH ERROR:");
-console.log("JWT_SECRET LENGTH:", process.env.JWT_SECRET?.length);
-console.log("JWT_SECRET LENGTH:", process.env.JWT_SECRET);
-  console.error("NAME:", error.name);
-  console.error("MESSAGE:", error.message);
-
-  return res.status(401).json({
-    success: false,
-    message: error.message,
-  });
-
-}
-
-  };
-
-export default authMiddleware;
-
-/* =====================================
-   ADMIN AUTH MIDDLEWARE
-===================================== */
-
-export const protectAdmin = async (req, res, next) => {
+export const protectAdmin = (req, res, next) => {
   return authMiddleware(req, res, () => {
-
-    // Assumption: your User model has role: "admin"
     if (req.user?.role !== "admin") {
       return res.status(403).json({
         success: false,
@@ -180,6 +63,28 @@ export const protectAdmin = async (req, res, next) => {
       });
     }
 
-    next();
+    return next();
   });
 };
+
+export const authorizeRoles = (...roles) => {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied",
+      });
+    }
+
+    return next();
+  };
+};
+
+export default authMiddleware;

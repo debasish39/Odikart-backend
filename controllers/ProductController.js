@@ -4200,334 +4200,272 @@ onsole.log("🔔 Notification result:", {
 
 
 export const updateProduct = async (req, res) => {
-  try {
-    const userId =
-      req.user?._id ||
-      req.user?.id;
+  const requestId = `PRODUCT-UPDATE-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const startedAt = Date.now();
 
+  console.log("\n==================================================");
+  console.log(`🛠️ ${requestId} PRODUCT UPDATE START`);
+  console.log("==================================================");
+
+  try {
+    console.log("\n========== 1. REQUEST ==========");
+    console.log("Request ID:", requestId);
+    console.log("Method:", req.method);
+    console.log("URL:", req.originalUrl);
+    console.log("Content-Type:", req.headers["content-type"]);
+    console.log("Product ID:", req.params.id);
+    console.log("Body keys:", Object.keys(req.body || {}));
+    console.log("Raw body:", req.body);
+    console.log("File fields:", Object.keys(req.files || {}));
+    console.log("Files summary:", Object.entries(req.files || {}).map(([field, files]) => ({
+      field,
+      count: Array.isArray(files) ? files.length : (files ? 1 : 0),
+      files: (Array.isArray(files) ? files : files ? [files] : []).map(file => ({
+        originalname: file?.originalname,
+        mimetype: file?.mimetype,
+        size: file?.size,
+        path: file?.path,
+        url: file?.secure_url || file?.location || file?.url,
+      }))
+    })));
+
+    console.log("\n========== 2. AUTH ==========");
+    const userId = req.user?._id || req.user?.id;
     const userRole = req.user?.role;
+    console.log("User ID:", userId);
+    console.log("User role:", userRole);
+    console.log("Authenticated user exists:", Boolean(req.user));
 
     if (!userId) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required",
-      });
+      console.error(`❌ ${requestId} Missing authenticated user`);
+      return res.status(401).json({ success: false, message: "Authentication required", debug: { requestId } });
     }
 
-    const product = await Product.findById(
-      req.params.id
-    );
-
+    console.log("\n========== 3. FIND PRODUCT ==========");
+    const product = await Product.findById(req.params.id);
+    console.log("Product found:", Boolean(product));
     if (!product) {
-      return res.status(404).json({
-        success: false,
-        message: "Product not found",
-      });
+      console.error(`❌ ${requestId} Product not found`);
+      return res.status(404).json({ success: false, message: "Product not found", debug: { requestId } });
     }
+    console.log("Existing product snapshot:", {
+      _id: product._id,
+      title: product.title,
+      seller: product.seller,
+      variants: product.variants?.map(v => ({ sku: v.sku, price: v.price, originalPrice: v.originalPrice, stock: v.stock })),
+      shipping: product.shipping,
+      seo: product.seo,
+      offer: product.offer,
+    });
 
-    /* =====================================================
-       ADMIN / SELLER AUTHORIZATION
-    ===================================================== */
-
+    console.log("\n========== 4. AUTHORIZATION ==========");
     if (userRole === "admin") {
-      // Admin can update any product.
+      console.log("✅ Admin update permission");
     } else if (userRole === "seller") {
-      if (
-        String(product.seller) !== String(userId)
-      ) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "You can only update your own products",
-        });
+      console.log("Product seller:", product.seller);
+      console.log("Request user:", userId);
+      if (String(product.seller) !== String(userId)) {
+        console.error(`❌ ${requestId} Seller ownership check failed`);
+        return res.status(403).json({ success: false, message: "You can only update your own products", debug: { requestId } });
       }
 
-      const seller = await User.findById(
-        userId
-      ).select(
-        "role sellerStatus isBlocked isDeleted sellerInfo.verification.status"
-      );
-
-      if (!seller) {
-        return res.status(404).json({
-          success: false,
-          message: "Seller not found",
-        });
-      }
-
-      if (seller.isBlocked || seller.isDeleted) {
-        return res.status(403).json({
-          success: false,
-          message: "Seller account is not active",
-        });
-      }
-
-      if (seller.sellerStatus !== "approved") {
-        return res.status(403).json({
-          success: false,
-          message: "Seller account is not approved",
-        });
-      }
-
-      if (
-        seller.sellerInfo?.verification?.status !==
-        "approved"
-      ) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Seller verification is not approved",
-        });
-      }
+      const seller = await User.findById(userId).select("role sellerStatus isBlocked isDeleted sellerInfo.verification.status");
+      console.log("Seller record:", seller ? {
+        role: seller.role,
+        sellerStatus: seller.sellerStatus,
+        blocked: seller.isBlocked,
+        deleted: seller.isDeleted,
+        verificationStatus: seller.sellerInfo?.verification?.status,
+      } : null);
+      if (!seller) return res.status(404).json({ success: false, message: "Seller not found", debug: { requestId } });
+      if (seller.isBlocked || seller.isDeleted) return res.status(403).json({ success: false, message: "Seller account is not active", debug: { requestId } });
+      if (seller.sellerStatus !== "approved") return res.status(403).json({ success: false, message: "Seller account is not approved", debug: { requestId } });
+      if (seller.sellerInfo?.verification?.status !== "approved") return res.status(403).json({ success: false, message: "Seller verification is not approved", debug: { requestId } });
     } else {
-      return res.status(403).json({
-        success: false,
-        message:
-          "Seller or admin access required",
-      });
+      console.error(`❌ ${requestId} Role check failed:`, userRole);
+      return res.status(403).json({ success: false, message: "Seller or admin access required", debug: { requestId, userRole } });
     }
 
-    /* =====================================================
-       SNAPSHOT PREVIOUS VARIANTS
-    ===================================================== */
-
-    const previousVariants = Array.isArray(
-      product.variants
-    )
-      ? product.variants.map((variant) =>
-          typeof variant?.toObject === "function"
-            ? variant.toObject()
-            : { ...variant }
-        )
+    console.log("\n========== 5. PARSE JSON FIELDS ==========");
+    const previousVariants = Array.isArray(product.variants)
+      ? product.variants.map(variant => typeof variant?.toObject === "function" ? variant.toObject() : { ...variant })
       : [];
 
-    /* =====================================================
-       ALLOWED UPDATE FIELDS
-    ===================================================== */
+    const parsedTags = parseJsonField(req.body.tags, []);
+    const parsedVariants = parseJsonField(req.body.variants, []);
+    const parsedShipping = parseJsonField(req.body.shipping, product.shipping || {});
+    const parsedSeo = parseJsonField(req.body.seo, product.seo || {});
+    const parsedOffer = parseJsonField(req.body.offer, product.offer || {});
+
+    console.log("Parsed JSON field diagnostics:", {
+      tags: { incomingType: typeof req.body.tags, parsedIsArray: Array.isArray(parsedTags), parsed: parsedTags },
+      variants: { incomingType: typeof req.body.variants, parsedIsArray: Array.isArray(parsedVariants), count: parsedVariants?.length, parsed: parsedVariants },
+      shipping: { incomingType: typeof req.body.shipping, parsedIsObject: typeof parsedShipping === "object", parsedIsArray: Array.isArray(parsedShipping), parsed: parsedShipping },
+      seo: { incomingType: typeof req.body.seo, parsedIsObject: typeof parsedSeo === "object", parsedIsArray: Array.isArray(parsedSeo), parsed: parsedSeo },
+      offer: { incomingType: typeof req.body.offer, parsedIsObject: typeof parsedOffer === "object", parsedIsArray: Array.isArray(parsedOffer), parsed: parsedOffer },
+    });
 
     const allowedFields = [
-      "title",
-      "description",
-      "shortDescription",
-      "category",
-      "subCategory",
-      "tags",
-      "brand",
-      "productType",
-      "variants",
-      "currency",
-      "minimumOrderQuantity",
-      "maximumOrderQuantity",
-      "shipping",
-      "material",
-      "warrantyInformation",
-      "returnPolicy",
-      "shippingInformation",
-      "seo",
-      "offer",
-      "featured",
-      "trending",
-      "bestSeller",
-      "isNewArrival",
-      "isActive",
+      "title", "description", "shortDescription", "category", "subCategory", "brand", "productType", "currency",
+      "minimumOrderQuantity", "maximumOrderQuantity", "material", "warrantyInformation", "returnPolicy",
+      "shippingInformation", "featured", "trending", "bestSeller", "isNewArrival", "isActive",
     ];
+    const changedFields = allowedFields.filter(field => req.body[field] !== undefined);
+    console.log("Allowed fields received:", changedFields);
+    for (const field of allowedFields) if (req.body[field] !== undefined) product[field] = req.body[field];
 
-    for (const field of allowedFields) {
-      if (req.body[field] !== undefined) {
-        product[field] = req.body[field];
-      }
+    if (req.body.tags !== undefined) {
+      product.tags = Array.isArray(parsedTags) ? parsedTags.map(tag => cleanString(tag, 50)).filter(Boolean).slice(0, 50) : [];
     }
+    if (req.body.variants !== undefined) product.variants = parsedVariants;
+    if (req.body.shipping !== undefined) product.shipping = parsedShipping;
+    if (req.body.seo !== undefined) product.seo = parsedSeo;
+    if (req.body.offer !== undefined) product.offer = parsedOffer;
 
-    /* =====================================================
-       NORMALIZE REGULAR PRICE
-       -----------------------------------------------------
-       When no offer is enabled, synchronize regular and
-       selling prices while supporting older admin editors.
-    ===================================================== */
-
-    if (
-      Array.isArray(req.body.variants) &&
-      Array.isArray(product.variants) &&
-      product.offer?.enabled !== true
-    ) {
-      product.variants = product.variants.map(
-        (variant) => {
-          const currentVariant =
-            typeof variant?.toObject === "function"
-              ? variant.toObject()
-              : { ...variant };
-
-          const normalizeSku = (value) =>
-            String(value || "")
-              .trim()
-              .toUpperCase();
-
-          const incomingVariant =
-            req.body.variants.find(
-              (item) =>
-                normalizeSku(item?.sku) ===
-                normalizeSku(currentVariant?.sku)
-            );
-
-          const previousVariant =
-            previousVariants.find(
-              (item) =>
-                normalizeSku(item?.sku) ===
-                normalizeSku(currentVariant?.sku)
-            );
-
-          const incomingPrice = Number(
-            incomingVariant?.price
-          );
-
-          const incomingOriginalPrice = Number(
-            incomingVariant?.originalPrice
-          );
-
-          const oldPrice = Number(
-            previousVariant?.price
-          );
-
-          const oldOriginalPrice = Number(
-            previousVariant?.originalPrice
-          );
-
-          const priceProvided =
-            incomingVariant?.price !== undefined &&
-            Number.isFinite(incomingPrice);
-
-          const originalPriceProvided =
-            incomingVariant?.originalPrice !==
-              undefined &&
-            Number.isFinite(incomingOriginalPrice);
-
-          let regularPrice;
-
-          if (
-            previousVariant &&
-            priceProvided &&
-            originalPriceProvided
-          ) {
-            const priceChanged =
-              incomingPrice !== oldPrice;
-
-            const originalPriceChanged =
-              incomingOriginalPrice !==
-              oldOriginalPrice;
-
-            if (
-              originalPriceChanged &&
-              !priceChanged
-            ) {
-              regularPrice = incomingOriginalPrice;
-            } else if (
-              priceChanged &&
-              !originalPriceChanged
-            ) {
-              // Compatibility with older editors.
-              regularPrice = incomingPrice;
-            } else if (
-              originalPriceChanged &&
-              priceChanged
-            ) {
-              regularPrice = incomingOriginalPrice;
-            } else {
-              regularPrice = incomingOriginalPrice;
-            }
-          } else if (originalPriceProvided) {
-            regularPrice = incomingOriginalPrice;
-          } else if (priceProvided) {
-            regularPrice = incomingPrice;
-          } else {
-            regularPrice = Number(
-              currentVariant.originalPrice ??
-              currentVariant.price ??
-              0
-            );
-          }
-
-          if (
-            !Number.isFinite(regularPrice) ||
-            regularPrice < 0
-          ) {
-            regularPrice = 0;
-          }
-
-          return {
-            ...currentVariant,
-            originalPrice: regularPrice,
-            price: regularPrice,
-          };
-        }
-      );
-    }
-
-    /* =====================================================
-       APPLY OFFER
-       -----------------------------------------------------
-       Keep your existing offer calculation as the single
-       source of discounted selling prices.
-    ===================================================== */
-
-    product.variants = applyOfferToVariants(
-      product.variants,
-      product.offer
-    );
-
-    /* =====================================================
-       CALCULATE CURRENT SELLING PRICE
-    ===================================================== */
-
-    const currentSellingPrice =
-      getLowestActivePrice(product.variants);
-
-    /* =====================================================
-       SAVE PRODUCT
-    ===================================================== */
-
-    await product.save();
-
-    /* =====================================================
-       WISHLIST PRICE-DROP NOTIFICATIONS
-       -----------------------------------------------------
-       Notification failures must not undo a successful
-       product update.
-    ===================================================== */
-
-    try {
-      await notifyWishlistPriceDrop({
-        product,
-        currentPrice: currentSellingPrice,
+    console.log("\n========== 6. NORMALIZE PRICES ==========");
+    if (Array.isArray(parsedVariants) && Array.isArray(product.variants) && product.offer?.enabled !== true) {
+      product.variants = product.variants.map(variant => {
+        const currentVariant = typeof variant?.toObject === "function" ? variant.toObject() : { ...variant };
+        const normalizeSku = value => String(value || "").trim().toUpperCase();
+        const incomingVariant = parsedVariants.find(item => normalizeSku(item?.sku) === normalizeSku(currentVariant?.sku));
+        const previousVariant = previousVariants.find(item => normalizeSku(item?.sku) === normalizeSku(currentVariant?.sku));
+        const incomingPrice = Number(incomingVariant?.price);
+        const incomingOriginalPrice = Number(incomingVariant?.originalPrice);
+        const oldPrice = Number(previousVariant?.price);
+        const oldOriginalPrice = Number(previousVariant?.originalPrice);
+        const priceProvided = incomingVariant?.price !== undefined && Number.isFinite(incomingPrice);
+        const originalPriceProvided = incomingVariant?.originalPrice !== undefined && Number.isFinite(incomingOriginalPrice);
+        let regularPrice;
+        if (previousVariant && priceProvided && originalPriceProvided) {
+          const priceChanged = incomingPrice !== oldPrice;
+          const originalPriceChanged = incomingOriginalPrice !== oldOriginalPrice;
+          if (originalPriceChanged && !priceChanged) regularPrice = incomingOriginalPrice;
+          else if (priceChanged && !originalPriceChanged) regularPrice = incomingPrice;
+          else if (originalPriceChanged && priceChanged) regularPrice = incomingOriginalPrice;
+          else regularPrice = incomingOriginalPrice;
+        } else if (originalPriceProvided) regularPrice = incomingOriginalPrice;
+        else if (priceProvided) regularPrice = incomingPrice;
+        else regularPrice = Number(currentVariant.originalPrice ?? currentVariant.price ?? 0);
+        if (!Number.isFinite(regularPrice) || regularPrice < 0) regularPrice = 0;
+        return { ...currentVariant, originalPrice: regularPrice, price: regularPrice };
       });
-    } catch (notificationError) {
-      console.error(
-        "Wishlist Price Drop Processing Error:",
-        notificationError?.message ||
-          notificationError
-      );
     }
+    console.log("Variants after price normalization:", product.variants?.map(v => ({ sku: v.sku, price: v.price, originalPrice: v.originalPrice, stock: v.stock })));
 
-    /* =====================================================
-       SUCCESS RESPONSE
-    ===================================================== */
+    console.log("\n========== 7. APPLY OFFER ==========");
+    console.log("Offer before calculation:", product.offer);
+    product.variants = applyOfferToVariants(product.variants, product.offer);
+    console.log("Variants after offer calculation:", product.variants?.map(v => ({ sku: v.sku, price: v.price, originalPrice: v.originalPrice, discountPercentage: v.discountPercentage, stock: v.stock })));
 
-    return res.status(200).json({
-      success: true,
-      message: "Product updated successfully",
-      product,
+    console.log("\n========== 8. FINAL VALIDATION SNAPSHOT ==========");
+    console.log("Modified product summary:", {
+      title: product.title,
+      changedFields,
+      tags: product.tags,
+      variants: product.variants,
+      shipping: product.shipping,
+      seo: product.seo,
+      offer: product.offer,
     });
-  } catch (error) {
-    console.error(
-      "Update Product Error:",
-      error
+    console.log("Current lowest active selling price:", getLowestActivePrice(product.variants));
+
+    console.log("\n========== 9. UPDATE PRODUCT MEDIA ==========");
+    const normalizeUploadedFiles = (field) => {
+      const value = req.files?.[field];
+      if (Array.isArray(value)) return value;
+      return value ? [value] : [];
+    };
+    const uploadedImages = normalizeUploadedFiles("images");
+    const uploadedVideos = normalizeUploadedFiles("videos");
+    const getUploadedMediaUrl = (file) => file?.path || file?.secure_url || file?.location || file?.url || "";
+
+    // Parse deletion intent sent by the admin frontend.
+    const requestedRemoveImages = parseJsonField(req.body.removeImages, []);
+    const requestedRemoveVideos = parseJsonField(req.body.removeVideos, []);
+    const normalizeRemovalList = (value) =>
+      Array.isArray(value)
+        ? value.map((item) => String(item || "").trim()).filter(Boolean)
+        : [];
+
+    const removeImageUrls = normalizeRemovalList(requestedRemoveImages);
+    const removeVideoUrls = normalizeRemovalList(requestedRemoveVideos);
+
+    // Existing media is filtered first, then newly uploaded files are appended.
+    const existingMedia = product.media?.toObject?.() || product.media || {};
+    const existingImages = Array.isArray(existingMedia.images) ? existingMedia.images : [];
+    const existingVideos = Array.isArray(existingMedia.videos) ? existingMedia.videos : [];
+    const newImageUrls = uploadedImages.map(getUploadedMediaUrl).filter(Boolean);
+    const newVideoUrls = uploadedVideos.map(getUploadedMediaUrl).filter(Boolean);
+
+    const finalImages = existingImages.filter(
+      (url) => !removeImageUrls.includes(String(url || "").trim())
+    );
+    const finalVideos = existingVideos.filter(
+      (url) => !removeVideoUrls.includes(String(url || "").trim())
     );
 
-    return res.status(500).json({
-      success: false,
-      message:
-        error.message ||
-        "Failed to update product",
+    if (uploadedImages.length && newImageUrls.length !== uploadedImages.length) {
+      console.error(`⚠️ ${requestId} Some image uploads have no usable URL`, { uploaded: uploadedImages.length, usable: newImageUrls.length });
+    }
+    if (uploadedVideos.length && newVideoUrls.length !== uploadedVideos.length) {
+      console.error(`⚠️ ${requestId} Some video uploads have no usable URL`, { uploaded: uploadedVideos.length, usable: newVideoUrls.length });
+    }
+
+    // Apply removals and additions to the MongoDB media arrays.
+    product.media = {
+      ...existingMedia,
+      images: [...finalImages, ...newImageUrls],
+      videos: [...finalVideos, ...newVideoUrls],
+    };
+
+    // If the thumbnail was one of the removed images, point it at the next image.
+    if (removeImageUrls.includes(String(existingMedia.thumbnail || "").trim())) {
+      product.media.thumbnail = product.media.images[0] || "";
+    }
+
+    console.log("Media update summary:", {
+      existingImages: existingImages.length,
+      requestedImageRemovals: removeImageUrls.length,
+      removedImages: existingImages.length - finalImages.length,
+      newImages: newImageUrls.length,
+      finalImages: product.media.images.length,
+      existingVideos: existingVideos.length,
+      requestedVideoRemovals: removeVideoUrls.length,
+      removedVideos: existingVideos.length - finalVideos.length,
+      newVideos: newVideoUrls.length,
+      finalVideos: product.media.videos.length,
+      mediaUpdated: Boolean(removeImageUrls.length || removeVideoUrls.length || newImageUrls.length || newVideoUrls.length),
+      uploadedImageUrls: newImageUrls,
+      uploadedVideoUrls: newVideoUrls,
+      removeImageUrls,
+      removeVideoUrls,
     });
+
+    console.log("\n========== 10. SAVE TO MONGODB ==========");
+    await product.save();
+    console.log(`✅ ${requestId} Product save SUCCESS`, { elapsedMs: Date.now() - startedAt, productId: product._id });
+
+    console.log("\n========== 10. WISHLIST PRICE-DROP NOTIFICATIONS ==========");
+    const currentSellingPrice = getLowestActivePrice(product.variants);
+    try {
+      await notifyWishlistPriceDrop({ product, currentPrice: currentSellingPrice });
+      console.log("✅ Wishlist price-drop processing completed");
+    } catch (notificationError) {
+      console.error("⚠️ Wishlist Price Drop Processing Error:", notificationError?.message || notificationError);
+    }
+
+    console.log(`\n🎉 ${requestId} UPDATE COMPLETED`, { elapsedMs: Date.now() - startedAt });
+    return res.status(200).json({ success: true, message: "Product updated successfully", product, debug: { requestId, elapsedMs: Date.now() - startedAt } });
+  } catch (error) {
+    console.error(`\n❌ ${requestId} PRODUCT UPDATE FAILED`, { elapsedMs: Date.now() - startedAt });
+    console.error("Error name:", error?.name);
+    console.error("Error message:", error?.message);
+    console.error("Error stack:", error?.stack);
+    if (error?.errors) {
+      console.error("Mongoose validation detail:", Object.fromEntries(Object.entries(error.errors).map(([key, item]) => [key, { name: item?.name, message: item?.message, value: item?.value, kind: item?.kind, path: item?.path }])));
+    }
+    if (error?.cause) console.error("Error cause:", error.cause);
+    return res.status(500).json({ success: false, message: error.message || "Failed to update product", debug: { requestId, errorName: error?.name, elapsedMs: Date.now() - startedAt } });
   }
 };
 

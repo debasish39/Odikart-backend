@@ -10,6 +10,10 @@ import Category from "../models/Category.js";
 
 export const createBrand = async (req, res) => {
   try {
+    console.log("========== CREATE BRAND DEBUG ==========");
+    console.log("BODY:", req.body);
+    console.log("CONTENT TYPE:", req.headers["content-type"]);
+    console.log("======================================");
 
     const {
       name,
@@ -24,7 +28,6 @@ export const createBrand = async (req, res) => {
       phone,
       featured
     } = req.body;
-
 
     /* =====================================
        REQUIRED FIELDS
