@@ -1398,15 +1398,15 @@ export const signinWithPassword =
 
   console.log("🛍️ Customer login");
 
-  if (user.role !== "user") {
-
+  // Accept the canonical customer role plus legacy "customer" records.
+  // Do not silently convert seller/admin accounts into customer accounts.
+  const normalizedRole = String(user.role || "").trim().toLowerCase();
+  if (!["user", "customer"].includes(normalizedRole)) {
     return res.status(403).json({
       success: false,
-      message:
-        "This account cannot access the customer application.",
+      message: "This account cannot access the customer application.",
       role: user.role,
     });
-
   }
 
 }
@@ -1656,27 +1656,35 @@ export const firebasePhoneLogin = async (req, res) => {
       });
     }
 
-    // 5) Check application/role before mutating an existing account.
-    if (user && app === "seller" && user.role !== "seller") {
+    // 5) Access checks: one account may use Customer + Seller modes.
+    // Customer mode is available to every non-admin account, including approved sellers.
+    const normalizedRole = String(user?.role || "").trim().toLowerCase();
+    const isAdmin = normalizedRole === "admin";
+
+    if (user && app === "customer" && isAdmin) {
       authDebug("firebase_phone_login.rejected", {
-        stage: "role_check",
+        stage: "customer_access_check",
         app,
         role: user.role,
       });
       return res.status(403).json({
         success: false,
-        message: "This account is not a seller",
+        message: "Admin accounts cannot access the customer application.",
+        role: user.role,
       });
     }
-    if (user && app === "customer" && user.role !== "user") {
+
+    // Seller mode is based on seller approval, not the legacy role field.
+    // This allows approved sellers to continue using Customer mode too.
+    if (user && app === "seller" && isAdmin) {
       authDebug("firebase_phone_login.rejected", {
-        stage: "role_check",
+        stage: "seller_access_check",
         app,
         role: user.role,
       });
       return res.status(403).json({
         success: false,
-        message: "This account cannot access the customer application.",
+        message: "Admin accounts cannot access the seller application.",
         role: user.role,
       });
     }
@@ -1794,6 +1802,7 @@ export const firebasePhoneLogin = async (req, res) => {
       });
     }
 
+    // Store the selected interface only; it does not remove either account capability.
     user.activeMode = app === "seller" ? "seller" : "customer";
     await user.save();
     authDebug("firebase_phone_login.user_saved", { app, role: user.role });
