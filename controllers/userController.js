@@ -2,6 +2,9 @@ import mongoose from "mongoose";
 import User from "../models/User.js";
 import bcrypt from "bcryptjs";
 import Address from "../models/Address.js";
+import Order from "../models/Order.js";
+import Wishlist from "../models/Wishlist.js";
+import Product from "../models/Product.js";
 
 /* =========================================================
    CONSTANTS
@@ -303,39 +306,106 @@ export const getUsers = async (req, res) => {
     }
 
     const requestedPage = Number(req.query.page);
-
     const page =
       Number.isInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
 
-    const limit = 20;
-
+    // Keep the existing endpoint pagination contract.
+    const limit = Math.max(1, Math.min(Number(req.query.limit) || 20, 100));
     const skip = (page - 1) * limit;
 
-    const users = await User.find({
-      isDeleted: false,
-    })
-      .select(
-        "-password " +
-          "-otp " +
-          "-otpExpiry " +
-          "-resetPasswordOTP " +
-          "-resetPasswordOTPExpiry " +
-          "-sellerInfo.kyc",
-      )
-      .skip(skip)
-      .limit(limit)
-      .sort({
-        createdAt: -1,
-      })
-      .lean();
+    const [users, totalUsers] = await Promise.all([
+      User.find({ isDeleted: false })
+        .select(
+          "-password " +
+            "-otp " +
+            "-otpExpiry " +
+            "-resetPasswordOTP " +
+            "-resetPasswordOTPExpiry " +
+            "-sellerInfo.kyc",
+        )
+        .skip(skip)
+        .limit(limit)
+        .sort({ createdAt: -1 })
+        .lean(),
+      User.countDocuments({ isDeleted: false }),
+    ]);
 
-    const totalUsers = await User.countDocuments({
-      isDeleted: false,
-    });
+    const userIds = users.map((user) => user._id);
+
+    // No need to run analytics queries when the current page is empty.
+    if (userIds.length > 0) {
+      const [orderStats, wishlistStats, reviewStats] = await Promise.all([
+        Order.aggregate([
+          { $match: { userId: { $in: userIds } } },
+          {
+            $group: {
+              _id: "$userId",
+              totalOrders: { $sum: 1 },
+              totalSpent: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $eq: ["$payment.status", "Paid"] },
+                        { $ne: ["$payment.status", "Refunded"] },
+                      ],
+                    },
+                    { $ifNull: ["$pricing.total", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ]),
+        Wishlist.aggregate([
+          { $match: { userId: { $in: userIds } } },
+          {
+            $project: {
+              userId: 1,
+              wishlistCount: {
+                $size: { $ifNull: ["$items", []] },
+              },
+            },
+          },
+        ]),
+        Product.aggregate([
+          { $unwind: "$reviews" },
+          { $match: { "reviews.user": { $in: userIds } } },
+          {
+            $group: {
+              _id: "$reviews.user",
+              reviewCount: { $sum: 1 },
+            },
+          },
+        ]),
+      ]);
+
+      const orderMap = new Map(
+        orderStats.map((item) => [String(item._id), item]),
+      );
+      const wishlistMap = new Map(
+        wishlistStats.map((item) => [String(item.userId), item.wishlistCount]),
+      );
+      const reviewMap = new Map(
+        reviewStats.map((item) => [String(item._id), item.reviewCount]),
+      );
+
+      for (const user of users) {
+        const id = String(user._id);
+        const order = orderMap.get(id);
+
+        user.totalOrders = Number(order?.totalOrders || 0);
+        user.totalSpent = Number(order?.totalSpent || 0);
+        user.wishlistCount = Number(wishlistMap.get(id) || 0);
+        user.reviewCount = Number(reviewMap.get(id) || 0);
+      }
+    }
 
     return res.status(200).json({
       success: true,
       page,
+      limit,
       count: users.length,
       totalUsers,
       users,

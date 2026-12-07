@@ -1,6 +1,100 @@
 
 import mongoose from "mongoose";
 
+/* =========================================================
+   COURIER KYC DOCUMENT SCHEMA
+========================================================= */
+
+const courierDocumentSchema = new mongoose.Schema(
+  {
+    // Private Cloudinary asset ID.
+    publicId: {
+      type: String,
+      default: "",
+      select: false,
+    },
+
+    resourceType: {
+      type: String,
+      enum: ["image"],
+      default: "image",
+    },
+
+    deliveryType: {
+      type: String,
+      enum: ["authenticated"],
+      default: "authenticated",
+    },
+
+    format: {
+      type: String,
+      enum: ["jpg", "jpeg", "png", "webp", ""],
+      default: "",
+    },
+
+    // Never expose a complete identity document number.
+    // Prefer storing only maskedNumber.
+    documentNumber: {
+      type: String,
+      default: "",
+      trim: true,
+      select: false,
+    },
+
+    maskedNumber: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
+    uploadedAt: {
+      type: Date,
+      default: null,
+    },
+
+    verified: {
+      type: Boolean,
+      default: false,
+    },
+
+    verificationStatus: {
+      type: String,
+      enum: [
+        "not_uploaded",
+        "pending",
+        "verified",
+        "rejected",
+      ],
+      default: "not_uploaded",
+    },
+
+    verifiedAt: {
+      type: Date,
+      default: null,
+    },
+
+    verifiedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+
+    rejectionReason: {
+      type: String,
+      default: "",
+      trim: true,
+      maxlength: 500,
+    },
+  },
+  {
+    _id: false,
+  },
+);
+
+/* =========================================================
+   COURIER SCHEMA
+========================================================= */
+
 const courierSchema = new mongoose.Schema(
   {
     /* =====================================================
@@ -12,7 +106,6 @@ const courierSchema = new mongoose.Schema(
       ref: "User",
       required: true,
       unique: true,
-      index: true,
     },
 
     /* =====================================================
@@ -81,68 +174,23 @@ const courierSchema = new mongoose.Schema(
     },
 
     /* =====================================================
-       IDENTITY / VERIFICATION DOCUMENTS
+       PRIVATE KYC DOCUMENTS
     ===================================================== */
 
     documents: {
-      /* ---------------------------------------------------
-         AADHAAR
-      --------------------------------------------------- */
-
       aadhaar: {
-        documentUrl: {
-          type: String,
-          default: "",
-        },
-
-        documentNumber: {
-          type: String,
-          default: "",
-          trim: true,
-        },
-
-        uploadedAt: {
-          type: Date,
-          default: null,
-        },
-
-        verified: {
-          type: Boolean,
-          default: false,
-        },
+        type: courierDocumentSchema,
+        default: () => ({}),
       },
 
-      /* ---------------------------------------------------
-         DRIVING LICENCE
-      --------------------------------------------------- */
-
       drivingLicense: {
-        documentUrl: {
-          type: String,
-          default: "",
-        },
-
-        documentNumber: {
-          type: String,
-          default: "",
-          trim: true,
-          uppercase: true,
-        },
-
-        uploadedAt: {
-          type: Date,
-          default: null,
-        },
-
-        verified: {
-          type: Boolean,
-          default: false,
-        },
+        type: courierDocumentSchema,
+        default: () => ({}),
       },
     },
 
     /* =====================================================
-       VERIFICATION STATUS
+       OVERALL VERIFICATION STATUS
     ===================================================== */
 
     verificationStatus: {
@@ -217,9 +265,10 @@ const courierSchema = new mongoose.Schema(
       index: true,
     },
 
+    // New couriers remain inactive until admin approval.
     isActive: {
       type: Boolean,
-      default: true,
+      default: false,
     },
 
     /* =====================================================
@@ -250,7 +299,7 @@ const courierSchema = new mongoose.Schema(
 
     /* =====================================================
        LIVE LOCATION (GEOJSON)
-       Coordinates format: [longitude, latitude]
+       Coordinates: [longitude, latitude]
     ===================================================== */
 
     currentLocation: {
@@ -318,24 +367,28 @@ const courierSchema = new mongoose.Schema(
 
   {
     timestamps: true,
-  }
+  },
 );
 
 /* =========================================================
    INDEXES
 ========================================================= */
 
-// Geospatial queries for nearby courier discovery.
+// Geospatial queries.
 courierSchema.index({
   currentLocation: "2dsphere",
 });
 
-
-// Useful when searching for active couriers eligible for delivery.
+// Find active and verified couriers.
 courierSchema.index({
   verificationStatus: 1,
   status: 1,
   isActive: 1,
+});
+
+// Find couriers by service area.
+courierSchema.index({
+  serviceAreas: 1,
 });
 
 /* =========================================================

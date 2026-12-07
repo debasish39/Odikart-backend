@@ -1,184 +1,344 @@
-// middleware/courierUploadMiddleware.js
-// Secure, isolated upload pipeline for Courier photos and KYC documents.
-// Requires: npm install file-type
 
 import multer from "multer";
 import cloudinary from "../config/cloudinary.js";
 import { fileTypeFromBuffer } from "file-type";
 import { randomUUID } from "node:crypto";
 
-const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB per file
-const ALLOWED_FIELDS = new Set(["photo", "aadhaar", "drivingLicense"]);
+const MAX_FILE_SIZE = 5 * 1024 * 1024;
+
 const ALLOWED_IMAGE_TYPES = new Map([
   ["image/jpeg", "jpg"],
   ["image/png", "png"],
   ["image/webp", "webp"],
 ]);
 
-const memoryUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: MAX_FILE_SIZE,
-    files: 3,
-    fields: 20,
-    fieldSize: 64 * 1024,
+const UPLOAD_CONFIG = {
+  photo: {
+    folder: "eshop/courier/profile",
+    deliveryType: "upload",
   },
-  fileFilter: (req, file, cb) => {
-    if (!ALLOWED_FIELDS.has(file.fieldname)) {
-      return cb(new multer.MulterError("LIMIT_UNEXPECTED_FILE", file.fieldname));
-    }
-
-    // MIME type is only a preliminary check. The actual file signature is checked below.
-    if (!ALLOWED_IMAGE_TYPES.has(file.mimetype)) {
-      return cb(new Error("Only JPEG, PNG, and WebP image files are accepted."));
-    }
-
-    cb(null, true);
+  aadhaar: {
+    folder: "eshop/courier/kyc/aadhaar",
+    deliveryType: "authenticated",
   },
-}).fields([
-  { name: "photo", maxCount: 1 },
-  { name: "aadhaar", maxCount: 1 },
-  { name: "drivingLicense", maxCount: 1 },
-]);
-
-
-const folderForField = (fieldname) => {
-  switch (fieldname) {
-    case "photo":
-      return "eshop/courier/profile";
-    case "aadhaar":
-      return "eshop/courier/kyc/aadhaar";
-    case "drivingLicense":
-      return "eshop/courier/kyc/driving-license";
-    default:
-      throw new Error("Unsupported upload field");
-  }
+  drivingLicense: {
+    folder: "eshop/courier/kyc/driving-license",
+    deliveryType: "authenticated",
+  },
 };
 
+/* =========================================
+   CLOUDINARY UPLOAD
+========================================= */
 
-const uploadBufferToCloudinary = (buffer, options) =>
-  new Promise((resolve, reject) => {
+const uploadBufferToCloudinary = (buffer, options) => {
+  return new Promise((resolve, reject) => {
+    const uploadOptions = {
+      folder: options.folder,
+      resource_type: "image",
+      type: options.deliveryType,
+      public_id: `courier_${options.field}_${randomUUID()}`,
+      overwrite: false,
+      unique_filename: false,
+      use_filename: false,
+      format: options.extension,
+    };
+
     const stream = cloudinary.uploader.upload_stream(
-      {
-        folder: options.folder,
-        resource_type: "image",
-        public_id: options.publicId,
-        overwrite: false,
-        unique_filename: true,
-        use_filename: false,
-        allowed_formats: ["jpg", "jpeg", "png", "webp"],
-      },
+      uploadOptions,
       (error, result) => {
-        if (error) return reject(error);
-        if (!result?.secure_url) {
-          return reject(new Error("Cloudinary did not return a secure upload URL"));
+        if (error) {
+          return reject(error);
         }
+
+        if (!result?.public_id) {
+          return reject(new Error("Cloudinary upload failed."));
+        }
+
         resolve(result);
       },
     );
 
     stream.end(buffer);
   });
+};
 
+/* =========================================
+   DELETE CLOUDINARY ASSET
+========================================= */
 
-const safeDeleteCloudinaryAsset = async (publicId) => {
+export const deleteCloudinaryAsset = async (
+  publicId,
+  options = {},
+) => {
+  if (!publicId) return;
+
   try {
-    if (publicId) {
-      await cloudinary.uploader.destroy(publicId, { resource_type: "image" });
+    const result = await cloudinary.uploader.destroy(publicId, {
+      resource_type: options.resourceType || "image",
+      type: options.deliveryType || "upload",
+      invalidate: true,
+    });
+
+    if (result?.result !== "ok" && result?.result !== "not found") {
+      console.warn("Cloudinary asset deletion:", result?.result);
     }
-  } catch {
-    // Deliberately do not log document URLs, IDs, or raw Cloudinary errors here.
+
+    return result;
+  } catch (error) {
+    console.error(
+      "Cloudinary cleanup failed:",
+      error?.message,
+    );
+
+    return null;
   }
 };
 
+/* =========================================
+   DELETE MULTIPLE UPLOADED ASSETS
+========================================= */
 
-const validateAndUploadFiles = async (req) => {
+export const cleanupUploadedAssets = async (assets = []) => {
+  await Promise.all(
+    assets.map((asset) =>
+      deleteCloudinaryAsset(asset.publicId, {
+        resourceType: asset.resourceType,
+        deliveryType: asset.deliveryType,
+      }),
+    ),
+  );
+};
+
+/* =========================================
+   VALIDATE FILE CONTENT
+========================================= */
+
+const validateFiles = async (req, allowedFields) => {
   const files = req.files || {};
-  const uploadedAssets = [];
+  const validatedFiles = [];
 
-
-  // Validate signatures for every file before sending any of them to Cloudinary.
   for (const fieldname of Object.keys(files)) {
-    if (!ALLOWED_FIELDS.has(fieldname)) {
-      throw new Error("Unexpected upload field");
+    if (!allowedFields.has(fieldname)) {
+      throw new Error("Unexpected upload field.");
+    }
+
+    const fieldConfig = UPLOAD_CONFIG[fieldname];
+
+    if (!fieldConfig) {
+      throw new Error("Unsupported upload field.");
     }
 
     for (const file of files[fieldname] || []) {
       if (!Buffer.isBuffer(file.buffer) || file.buffer.length === 0) {
-        throw new Error("Uploaded file is empty or invalid");
+        throw new Error("Uploaded file is empty.");
       }
 
       if (file.buffer.length > MAX_FILE_SIZE) {
-        throw new Error("File exceeds the 5 MB limit");
+        throw new Error("Maximum file size is 5 MB.");
       }
 
       const detected = await fileTypeFromBuffer(file.buffer);
+
       if (!detected || !ALLOWED_IMAGE_TYPES.has(detected.mime)) {
-        throw new Error("File content is not a supported image");
+        throw new Error(
+          "Only valid JPEG, PNG and WebP images are accepted.",
+        );
       }
 
-      // Require MIME declared by the client to match the detected signature.
       if (detected.mime !== file.mimetype) {
-        throw new Error("File type does not match its content");
+        throw new Error(
+          "File type does not match its actual content.",
+        );
       }
 
-      file.detectedMimeType = detected.mime;
-      file.detectedExtension = ALLOWED_IMAGE_TYPES.get(detected.mime);
+      validatedFiles.push({
+        fieldname,
+        file,
+        extension: ALLOWED_IMAGE_TYPES.get(detected.mime),
+        config: fieldConfig,
+      });
     }
   }
 
+  return validatedFiles;
+};
+
+/* =========================================
+   UPLOAD VALIDATED FILES
+========================================= */
+
+const validateAndUploadFiles = async (req, allowedFields) => {
+  const validatedFiles = await validateFiles(req, allowedFields);
+
+  const uploadedAssets = [];
 
   try {
-    for (const fieldname of Object.keys(files)) {
-      for (const file of files[fieldname] || []) {
-        const folder = folderForField(fieldname);
-        const publicId = `courier_${fieldname}_${randomUUID()}`;
-        const result = await uploadBufferToCloudinary(file.buffer, {
-          folder,
-          publicId,
-        });
+    for (const item of validatedFiles) {
+      const { fieldname, file, extension, config } = item;
 
-        uploadedAssets.push(result.public_id);
+      const result = await uploadBufferToCloudinary(
+        file.buffer,
+        {
+          field: fieldname,
+          folder: config.folder,
+          deliveryType: config.deliveryType,
+          extension,
+        },
+      );
 
-        // Preserve compatibility with controller getUploadedFileUrl(file), which reads file.path.
-        file.path = result.secure_url;
-        file.secure_url = result.secure_url;
-        file.public_id = result.public_id;
-        file.cloudinaryResourceType = result.resource_type;
-        file.size = result.bytes;
+      const asset = {
+        field: fieldname,
+        publicId: result.public_id,
+        format: result.format || extension,
+        resourceType: result.resource_type || "image",
+        deliveryType: config.deliveryType,
+        bytes: result.bytes,
+      };
+
+      uploadedAssets.push(asset);
+
+      // Attach Cloudinary metadata to the Multer file.
+      file.public_id = asset.publicId;
+      file.cloudinaryResourceType = asset.resourceType;
+      file.cloudinaryDeliveryType = asset.deliveryType;
+      file.cloudinaryFormat = asset.format;
+
+      if (config.deliveryType === "authenticated") {
+        // Never expose a public URL for KYC documents.
+        file.path = "";
+        file.secure_url = "";
+      } else {
+        // Existing profile-photo controller compatibility.
+        file.path = result.secure_url || "";
+        file.secure_url = result.secure_url || "";
       }
     }
+
+    req.uploadedCloudinaryAssets = uploadedAssets;
+
+    req.kycUploadedAssets = uploadedAssets.filter(
+      (asset) => asset.deliveryType === "authenticated",
+    );
+
+    req.photoUploadedAssets = uploadedAssets.filter(
+      (asset) => asset.field === "photo",
+    );
+
+    return uploadedAssets;
   } catch (error) {
-    // If a multi-file request partially uploaded, remove those assets to avoid orphaned KYC files.
-    await Promise.all(uploadedAssets.map(safeDeleteCloudinaryAsset));
+    await cleanupUploadedAssets(uploadedAssets);
     throw error;
   }
 };
 
+/* =========================================
+   CREATE SEPARATE MULTER MIDDLEWARE
+========================================= */
 
-const courierUpload = (req, res, next) => {
-  memoryUpload(req, res, async (multerError) => {
-    if (multerError) {
-      const isLimit = multerError instanceof multer.MulterError;
-      return res.status(isLimit ? 400 : 415).json({
-        success: false,
-        message: isLimit
-          ? "Upload rejected. Check file count, field names, and the 5 MB per-file limit."
-          : "Upload rejected. Only JPEG, PNG, and WebP images are accepted.",
-      });
-    }
+const createCourierUploadMiddleware = ({
+  allowedFields,
+  maxFiles,
+}) => {
+  const allowedFieldSet = new Set(allowedFields);
 
-    try {
-      await validateAndUploadFiles(req);
-      return next();
-    } catch {
-      return res.status(400).json({
-        success: false,
-        message: "Courier upload failed validation or cloud storage processing.",
-      });
-    }
-  });
+  const uploadFields = allowedFields.map((field) => ({
+    name: field,
+    maxCount: 1,
+  }));
+
+  const memoryUpload = multer({
+    storage: multer.memoryStorage(),
+
+    limits: {
+      fileSize: MAX_FILE_SIZE,
+      files: maxFiles,
+      fields: 20,
+      fieldSize: 64 * 1024,
+    },
+
+    fileFilter: (req, file, cb) => {
+      if (!allowedFieldSet.has(file.fieldname)) {
+        return cb(
+          new multer.MulterError(
+            "LIMIT_UNEXPECTED_FILE",
+            file.fieldname,
+          ),
+        );
+      }
+
+      // This is only an early check.
+      // Actual file contents are checked using file-type below.
+      if (!ALLOWED_IMAGE_TYPES.has(file.mimetype)) {
+        return cb(
+          new Error("Only JPEG, PNG and WebP images are accepted."),
+        );
+      }
+
+      cb(null, true);
+    },
+  }).fields(uploadFields);
+
+  return (req, res, next) => {
+    memoryUpload(req, res, async (multerError) => {
+      if (multerError) {
+        const isLimit = multerError instanceof multer.MulterError;
+
+        return res.status(isLimit ? 400 : 415).json({
+          success: false,
+          message: isLimit
+            ? "Upload rejected. Check file count, fields and the 5 MB file limit."
+            : "Only JPEG, PNG and WebP images are accepted.",
+        });
+      }
+
+      try {
+        await validateAndUploadFiles(req, allowedFieldSet);
+        return next();
+      } catch (error) {
+        console.error(
+          "Courier upload processing failed:",
+          error?.message,
+        );
+
+        return res.status(400).json({
+          success: false,
+          message:
+            error?.message || "Courier upload failed.",
+        });
+      }
+    });
+  };
 };
 
+/* =========================================
+   PROFILE PHOTO UPLOAD
+   Public Cloudinary delivery
+========================================= */
+
+export const courierProfileUpload = createCourierUploadMiddleware({
+  allowedFields: ["photo"],
+  maxFiles: 1,
+});
+
+/* =========================================
+   KYC DOCUMENT UPLOAD
+   Authenticated Cloudinary delivery
+========================================= */
+
+export const courierKycUpload = createCourierUploadMiddleware({
+  allowedFields: ["aadhaar", "drivingLicense"],
+  maxFiles: 2,
+});
+
+/* =========================================
+   DEFAULT EXPORT
+   Backward compatibility for older imports.
+
+   IMPORTANT:
+   Default middleware accepts profile photos only.
+========================================= */
+
+const courierUpload = courierProfileUpload;
 
 export default courierUpload;

@@ -1,5 +1,8 @@
-// routes/courierRoutes.js
 import express from "express";
+
+/* =========================================
+   EXISTING COURIER CONTROLLER
+========================================= */
 
 import {
   createCourier,
@@ -8,11 +11,6 @@ import {
   updateCourier,
   deleteCourier,
   enableCourier,
-  uploadCourierDocuments,
-  getCourierVerification,
-  verifyCourier,
-  rejectCourier,
-  resubmitCourierVerification,
   setCourierAvailable,
   setCourierOffline,
   updateCourierLocation,
@@ -25,82 +23,181 @@ import {
   canCourierReceiveOrder,
 } from "../controllers/courierController.js";
 
+/* =========================================
+   COURIER ONBOARDING
+========================================= */
+
 import {
   applyAsCourier,
   getMyCourierApplication,
 } from "../controllers/courierOnboardingController.js";
 
+/* =========================================
+   NEW KYC CONTROLLER
+========================================= */
+
+import {
+  getMyKycDocuments,
+  uploadMyKycDocuments,
+  getAdminKycQueue,
+  getKycDocumentPreview,
+  reviewKycDocument,
+  approveCourierKyc,
+  rejectCourierKyc,
+} from "../controllers/courierKycController.js";
+
+/* =========================================
+   AUTHENTICATION
+========================================= */
 
 import { authMiddleware, protectAdmin } from "../middleware/authMiddleware.js";
 
 import {
+  requireCourierRole,
   courierProfileAuth,
   verifiedCourierAuth,
-  requireOwnCourierId,
 } from "../middleware/courierAuthMiddleware.js";
 
+/* =========================================
+   UPLOAD MIDDLEWARE
+========================================= */
 
-// Dedicated courier upload pipeline: memory staging, signature validation,
-// strict field/size limits, then upload to Cloudinary.
-import courierUpload from "../middleware/courierUploadMiddleware.js";
-
+import {
+  courierProfileUpload,
+  courierKycUpload,
+} from "../middleware/courierUploadMiddleware.js";
 
 const router = express.Router();
 
+/* =========================================================
+   1. COURIER ONBOARDING
 
-/* ================= COURIER ONBOARDING ================= */
-router.post("/apply", authMiddleware, applyAsCourier);
-router.get("/my-application", authMiddleware, getMyCourierApplication);
+   Existing Seller and Customer accounts can apply.
+   Their original User role remains unchanged.
+========================================================= */
 
+// Apply as courier.
+router.post("/apply", authMiddleware, requireCourierRole, applyAsCourier);
 
-/* ================= ADMIN MANAGEMENT ================= */
-router.post("/", protectAdmin, courierUpload, createCourier);
+// Get own application.
+router.get(
+  "/my-application",
+  authMiddleware,
+  requireCourierRole,
+  getMyCourierApplication,
+);
+
+/* =========================================================
+   2. ADMIN COURIER MANAGEMENT
+========================================================= */
+
+// Create courier.
+// Only profile-photo uploads are accepted here.
+router.post("/", protectAdmin, courierProfileUpload, createCourier);
+
+// Get all couriers.
 router.get("/", protectAdmin, getCouriers);
+
+// Existing admin verification queue.
 router.get("/verification/queue", protectAdmin, getVerificationQueue);
 
+/* =========================================================
+   3. COURIER KYC DOCUMENTS
 
-/* ================= DOCUMENT MANAGEMENT ================= */
+   Courier must have an application.
+   Pending and rejected couriers can upload/resubmit.
+========================================================= */
+
+// Get own document statuses.
+router.get("/documents/me", courierProfileAuth, getMyKycDocuments);
+
+// Upload or replace Aadhaar / Driving Licence.
+// KYC files use authenticated Cloudinary delivery.
 router.post(
-  "/:id/documents",
+  "/documents/me",
   courierProfileAuth,
-  requireOwnCourierId,
-  courierUpload,
-  uploadCourierDocuments,
+  courierKycUpload,
+  uploadMyKycDocuments,
 );
 
+/* =========================================================
+   4. ADMIN KYC VERIFICATION
+========================================================= */
+
+// Get KYC applications.
+router.get("/admin/kyc", protectAdmin, getAdminKycQueue);
+
+// Generate temporary secure document preview.
+router.get(
+  "/admin/kyc/:id/preview/:documentType",
+  protectAdmin,
+  getKycDocumentPreview,
+);
+
+// Verify or reject an individual document.
 router.put(
-  "/:id/resubmit-verification",
-  courierProfileAuth,
-  requireOwnCourierId,
-  courierUpload,
-  resubmitCourierVerification,
+  "/admin/kyc/:id/document/:documentType",
+  protectAdmin,
+  reviewKycDocument,
 );
 
-router.get("/:id/verification", protectAdmin, getCourierVerification);
-router.put("/:id/verify", protectAdmin, verifyCourier);
-router.put("/:id/reject", protectAdmin, rejectCourier);
+// Final approval.
+// All required documents must be verified.
+router.put("/admin/kyc/:id/approve", protectAdmin, approveCourierKyc);
 
+// Reject complete application.
+router.put("/admin/kyc/:id/reject", protectAdmin, rejectCourierKyc);
 
-/* ================= COURIER AVAILABILITY ================= */
+/* =========================================================
+   5. COURIER AVAILABILITY
+
+   Only verified and active couriers can change availability.
+========================================================= */
+
 router.put("/availability/online", verifiedCourierAuth, setCourierAvailable);
+
 router.put("/availability/offline", verifiedCourierAuth, setCourierOffline);
 
+/* =========================================================
+   6. LIVE LOCATION UPDATES
+========================================================= */
 
-/* ================= LIVE LOCATION ================= */
+// Update courier location.
 router.put("/location", verifiedCourierAuth, updateCourierLocation);
+
+// Start location sharing.
 router.put("/location/start", verifiedCourierAuth, startLocationSharing);
+
+// Stop location sharing.
 router.put("/location/stop", verifiedCourierAuth, stopLocationSharing);
-router.get("/:courierId/location", authMiddleware, getCourierLocation);
 
+// Admin reads courier location.
+router.get("/:courierId/location", protectAdmin, getCourierLocation);
 
-/* ================= ADMIN COURIER CONTROL ================= */
+/* =========================================================
+   7. ADMIN COURIER CONTROL
+========================================================= */
+
+// Suspend courier.
 router.put("/:id/suspend", protectAdmin, suspendCourier);
+
+// Reactivate courier.
 router.put("/:id/reactivate", protectAdmin, reactivateCourier);
+
+// Enable courier.
 router.put("/:id/enable", protectAdmin, enableCourier);
+
+// Delete courier.
 router.delete("/:id", protectAdmin, deleteCourier);
-router.put("/:id", protectAdmin, courierUpload, updateCourier);
-router.get("/:id", protectAdmin, getCourierById);
+
+// Update courier.
+// Only profile photos are accepted.
+router.put("/:id", protectAdmin, courierProfileUpload, updateCourier);
+
+// Check order eligibility.
 router.get("/:id/order-eligibility", protectAdmin, canCourierReceiveOrder);
 
+// Get courier by ID.
+router.get("/:id", protectAdmin, getCourierById);
 
 export default router;

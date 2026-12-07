@@ -127,7 +127,9 @@ const isCourier = (req) => {
 /* Resolve the courier profile through the authenticated User account. */
 const getAuthenticatedCourier = (req) => {
   if (!req.user?._id || !isCourier(req)) return null;
-  return Courier.findOne({ userId: req.user._id });
+  return Courier.findOne({ userId: req.user._id }).select(
+    "+documents.aadhaar.publicId +documents.drivingLicense.publicId"
+  );
 };
 
 const sendServerError = (
@@ -148,53 +150,38 @@ const sendServerError = (
    COURIER VERIFICATION HELPERS
 ========================================================= */
 
-const hasAadhaar = (courier) => {
-  return Boolean(
-    courier?.documents?.aadhaar
-      ?.documentUrl
-  );
-};
+const hasAadhaar = (courier) =>
+  Boolean(courier?.documents?.aadhaar?.publicId);
 
-const hasDrivingLicense = (courier) => {
-  return Boolean(
-    courier?.documents?.drivingLicense
-      ?.documentUrl
-  );
-};
+const hasDrivingLicense = (courier) =>
+  Boolean(courier?.documents?.drivingLicense?.publicId);
 
 const isDocumentsVerified = (courier) => {
   if (!courier) return false;
 
+  const aadhaar = courier.documents?.aadhaar;
   const aadhaarVerified =
-    courier?.documents?.aadhaar?.verified === true;
+    aadhaar?.verified === true &&
+    aadhaar?.verificationStatus === "verified" &&
+    Boolean(aadhaar?.publicId);
 
-  // Cycle couriers require Aadhaar only.
   if (courier.vehicleType === "Cycle") {
     return aadhaarVerified;
   }
 
-  const drivingLicenseVerified =
-    courier?.documents?.drivingLicense?.verified === true;
+  const license = courier.documents?.drivingLicense;
+  const licenseVerified =
+    license?.verified === true &&
+    license?.verificationStatus === "verified" &&
+    Boolean(license?.publicId);
 
-  return aadhaarVerified && drivingLicenseVerified;
+  return aadhaarVerified && licenseVerified;
 };
 
 const isCourierVerified = (courier) => {
-  if (!courier) return false;
-
-  if (courier.verificationStatus !== "verified") {
-    return false;
-  }
-
-  const aadhaarExists = hasAadhaar(courier);
-
-  if (courier.vehicleType === "Cycle") {
-    return aadhaarExists && isDocumentsVerified(courier);
-  }
-
-  return (
-    aadhaarExists &&
-    hasDrivingLicense(courier) &&
+  return Boolean(
+    courier &&
+    courier.verificationStatus === "verified" &&
     isDocumentsVerified(courier)
   );
 };
@@ -633,13 +620,6 @@ const buildCourierPayload = (body = {}, files = {}) => {
 
 export const createCourier = async (req, res) => {
   try {
-    courierDebug("CREATE START", {
-      userId: req.user?._id,
-      role: req.user?.role,
-      body: { ...req.body, aadhaarNumber: req.body?.aadhaarNumber ? "[REDACTED]" : "" ,
-        drivingLicenseNumber: req.body?.drivingLicenseNumber ? "[REDACTED]" : "" },
-      fileKeys: Object.keys(req.files || {}),
-    });
     if (!isAdmin(req)) {
       return res.status(403).json({
         success: false,
@@ -654,12 +634,6 @@ export const createCourier = async (req, res) => {
       isCreate: true,
     });
 
-    courierDebug("CREATE VALIDATION", {
-      validationError,
-      vehicleType: body.vehicleType,
-      serviceAreas: body.serviceAreas,
-    });
-
     if (validationError) {
       return res.status(400).json({
         success: false,
@@ -667,9 +641,6 @@ export const createCourier = async (req, res) => {
       });
     }
 
-    const vehicleType = body.vehicleType || "Bike";
-
-    // Courier profiles must be linked to an existing authenticated User.
     const linkedUserId = body.userId;
     if (!isValidObjectId(linkedUserId)) {
       return res.status(400).json({
@@ -686,6 +657,13 @@ export const createCourier = async (req, res) => {
       });
     }
 
+    if (linkedUser.role !== "courier") {
+      return res.status(403).json({
+        success: false,
+        message: "The linked user must have a courier account",
+      });
+    }
+
     const existingCourier = await Courier.findOne({ userId: linkedUserId });
     if (existingCourier) {
       return res.status(409).json({
@@ -694,140 +672,32 @@ export const createCourier = async (req, res) => {
       });
     }
 
-    const aadhaarFile = files?.aadhaar?.[0];
-    const drivingLicenseFile =
-      files?.drivingLicense?.[0];
-
-    const aadhaarNumber =
-      normalizeAadhaarNumber(body.aadhaarNumber);
-
-    if (!aadhaarFile) {
+    // This admin endpoint creates the courier profile only.
+    // KYC documents must be uploaded through the private KYC endpoint.
+    if (files.aadhaar?.length || files.drivingLicense?.length ||
+        body.aadhaarNumber || body.drivingLicenseNumber) {
       return res.status(400).json({
         success: false,
-        message: "Aadhaar card is required",
+        message: "KYC documents must be submitted through the private courier KYC upload endpoint.",
       });
-    }
-
-    if (aadhaarNumber.length !== 12) {
-      return res.status(400).json({
-        success: false,
-        message: "Valid 12-digit Aadhaar number is required",
-      });
-    }
-
-    let drivingLicenseNumber = "";
-
-    if (vehicleType !== "Cycle") {
-      drivingLicenseNumber =
-        normalizeDrivingLicenseNumber(
-          body.drivingLicenseNumber
-        );
-
-      if (!drivingLicenseFile) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Driving Licence is required for this vehicle type",
-        });
-      }
-
-      if (!drivingLicenseNumber) {
-        return res.status(400).json({
-          success: false,
-          message: "Driving Licence number is required",
-        });
-      }
-    }
-
-    const aadhaarUrl = getUploadedFileUrl(aadhaarFile);
-
-    if (!aadhaarUrl) {
-      return res.status(400).json({
-        success: false,
-        message: "Unable to save Aadhaar document",
-      });
-    }
-
-    let drivingLicenseUrl = "";
-
-    if (vehicleType !== "Cycle") {
-      drivingLicenseUrl =
-        getUploadedFileUrl(drivingLicenseFile);
-
-      if (!drivingLicenseUrl) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Unable to save Driving Licence document",
-        });
-      }
     }
 
     const payload = buildCourierPayload(body, files);
-
-    payload.verificationStatus = "under_review";
-    payload.status = "offline";
-    payload.isActive = true;
-    payload.isLocationSharing = false;
-
-    payload.documents = {
-      aadhaar: {
-        documentUrl: aadhaarUrl,
-        documentNumber: aadhaarNumber,
-        uploadedAt: new Date(),
-        verified: false,
-      },
-      drivingLicense:
-        vehicleType === "Cycle"
-          ? {
-              documentUrl: "",
-              documentNumber: "",
-              uploadedAt: null,
-              verified: false,
-            }
-          : {
-              documentUrl: drivingLicenseUrl,
-              documentNumber: drivingLicenseNumber,
-              uploadedAt: new Date(),
-              verified: false,
-            },
-    };
-
-    courierDebug("CREATE PAYLOAD READY", {
-      vehicleType,
-      hasPhoto: Boolean(payload.photo),
-      hasAadhaarFile: Boolean(aadhaarFile),
-      hasDrivingLicenseFile: Boolean(drivingLicenseFile),
-      aadhaarUrl: Boolean(aadhaarUrl),
-      drivingLicenseUrl: Boolean(drivingLicenseUrl),
-      verificationStatus: payload.verificationStatus,
-      status: payload.status,
-      isActive: payload.isActive,
-    });
-
     payload.userId = linkedUser._id;
+    payload.verificationStatus = "pending";
+    payload.status = "offline";
+    payload.isActive = false;
+    payload.isLocationSharing = false;
 
     const courier = await Courier.create(payload);
 
-    courierDebug("CREATE SUCCESS", {
-      courierId: courier._id,
-      vehicleType: courier.vehicleType,
-      verificationStatus: courier.verificationStatus,
-      status: courier.status,
-    });
-
     return res.status(201).json({
       success: true,
-      message:
-        "Courier created successfully. Verification is under review.",
+      message: "Courier profile created. KYC documents are required before activation.",
       courier: sanitizeCourier(courier),
     });
   } catch (error) {
-    return sendServerError(
-      res,
-      error,
-      "Create Courier Error"
-    );
+    return sendServerError(res, error, "Create Courier Error");
   }
 };
 
@@ -897,45 +767,30 @@ const sanitizeCourierForAdmin = (courier) => {
   delete data.aadhaarNumber;
   delete data.drivingLicenseNumber;
 
-  if (data.documents) {
-    const mask = (value) => {
-      const digits = String(value || "");
-      if (!digits) return "";
-      return digits.length <= 4
-        ? "****"
-        : `${"*".repeat(Math.max(0, digits.length - 4))}${digits.slice(-4)}`;
-    };
+  const safeDoc = (doc) => ({
+    uploaded: Boolean(doc?.publicId),
+    maskedNumber: doc?.maskedNumber || "",
+    uploadedAt: doc?.uploadedAt || null,
+    verified: doc?.verified === true,
+    verificationStatus: doc?.verificationStatus || "not_uploaded",
+    rejectionReason: doc?.rejectionReason || "",
+    verifiedAt: doc?.verifiedAt || null,
+  });
 
+  if (data.documents) {
     data.documents = {
-      aadhaar: {
-        documentUrl: data.documents.aadhaar?.documentUrl || "",
-        documentNumber: mask(
-          data.documents.aadhaar?.documentNumber
-        ),
-        uploadedAt:
-          data.documents.aadhaar?.uploadedAt || null,
-        verified:
-          data.documents.aadhaar?.verified === true,
-      },
+      aadhaar: safeDoc(data.documents.aadhaar),
       drivingLicense:
         data.vehicleType === "Cycle"
           ? undefined
-          : {
-              documentUrl:
-                data.documents.drivingLicense?.documentUrl || "",
-              documentNumber: mask(
-                data.documents.drivingLicense?.documentNumber
-              ),
-              uploadedAt:
-                data.documents.drivingLicense?.uploadedAt || null,
-              verified:
-                data.documents.drivingLicense?.verified === true,
-            },
+          : safeDoc(data.documents.drivingLicense),
     };
   }
 
   return data;
 };
+
+
 
 export const getCourierById = async (req, res) => {
   try {
@@ -948,7 +803,9 @@ export const getCourierById = async (req, res) => {
       });
     }
 
-    const courier = await Courier.findById(id).lean();
+    const courier = await Courier.findById(id)
+      .select("+documents.aadhaar.publicId +documents.drivingLicense.publicId")
+      .lean();
 
     if (!courier) {
       return res.status(404).json({
@@ -981,14 +838,6 @@ export const getCourierById = async (req, res) => {
 
 export const updateCourier = async (req, res) => {
   try {
-    courierDebug("UPDATE START", {
-      courierId: req.params?.id,
-      userId: req.user?._id,
-      role: req.user?.role,
-      body: { ...req.body, aadhaarNumber: req.body?.aadhaarNumber ? "[REDACTED]" : "",
-        drivingLicenseNumber: req.body?.drivingLicenseNumber ? "[REDACTED]" : "" },
-      fileKeys: Object.keys(req.files || {}),
-    });
     if (!isAdmin(req)) {
       return res.status(403).json({
         success: false,
@@ -997,7 +846,6 @@ export const updateCourier = async (req, res) => {
     }
 
     const { id } = req.params;
-
     if (!isValidObjectId(id)) {
       return res.status(400).json({
         success: false,
@@ -1005,8 +853,9 @@ export const updateCourier = async (req, res) => {
       });
     }
 
-    const courier = await Courier.findById(id);
-
+    const courier = await Courier.findById(id).select(
+      "+documents.aadhaar.publicId +documents.drivingLicense.publicId"
+    );
     if (!courier) {
       return res.status(404).json({
         success: false,
@@ -1016,9 +865,7 @@ export const updateCourier = async (req, res) => {
 
     const body = req.body || {};
     const files = req.files || {};
-
-    const validationError =
-      validateCourierInput(body);
+    const validationError = validateCourierInput(body);
 
     if (validationError) {
       return res.status(400).json({
@@ -1027,268 +874,71 @@ export const updateCourier = async (req, res) => {
       });
     }
 
-    const nextVehicleType =
-      body.vehicleType !== undefined
-        ? body.vehicleType
-        : courier.vehicleType;
-
-    const payload =
-      buildCourierPayload(
-        body,
-        files
-      );
-
-    /* =========================
-       PHOTO
-    ========================= */
-
-    const photoFile =
-      files?.photo?.[0];
-
-    if (photoFile) {
-      const photoUrl =
-        getUploadedFileUrl(
-          photoFile
-        );
-
-      if (!photoUrl) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Unable to save courier photo",
-        });
-      }
-
-      payload.photo = photoUrl;
+    // Never accept KYC uploads or document numbers through profile update.
+    if (files.aadhaar?.length || files.drivingLicense?.length ||
+        body.aadhaarNumber || body.drivingLicenseNumber) {
+      return res.status(400).json({
+        success: false,
+        message: "Use the private KYC document endpoint to upload or replace identity documents.",
+      });
     }
 
-    /* =========================
-       AADHAAR
-    ========================= */
+    const previousVehicleType = courier.vehicleType;
+    const payload = buildCourierPayload(body, files);
 
-    const aadhaarFile =
-      files?.aadhaar?.[0];
+    // Only permit basic profile/admin fields here.
+    delete payload.isActive;
+    delete payload.status;
+    delete payload.isLocationSharing;
 
-    const aadhaarNumber =
-      normalizeAadhaarNumber(
-        body.aadhaarNumber
-      );
+    Object.entries(payload).forEach(([key, value]) => {
+      if (value !== undefined) courier[key] = value;
+    });
 
-    if (aadhaarFile) {
-      const url =
-        getUploadedFileUrl(
-          aadhaarFile
-        );
+    const nextVehicleType = courier.vehicleType;
 
-      if (!url) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Unable to save Aadhaar document",
-        });
+    // A vehicle-type change changes the required KYC set.
+    // Force a fresh KYC review rather than reusing approvals from another vehicle type.
+    if (body.vehicleType !== undefined && nextVehicleType !== previousVehicleType) {
+      for (const type of ["aadhaar", "drivingLicense"]) {
+        const doc = courier.documents?.[type];
+        if (doc) {
+          doc.verified = false;
+          doc.verificationStatus = doc.publicId ? "pending" : "not_uploaded";
+          doc.verifiedAt = null;
+          doc.verifiedBy = null;
+        }
       }
 
-      if (
-        aadhaarNumber.length !== 12
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Valid 12-digit Aadhaar number is required when uploading a new Aadhaar",
-        });
-      }
-
-      courier.documents.aadhaar =
-        {
-          documentUrl: url,
-          documentNumber:
-            aadhaarNumber,
-          uploadedAt:
-            new Date(),
-          verified: false,
-        };
-
-      courier.verificationStatus =
-        "under_review";
-
+      courier.verificationStatus = "under_review";
       courier.verifiedAt = null;
       courier.verifiedBy = null;
       courier.rejectionReason = "";
       courier.rejectedAt = null;
       courier.rejectedBy = null;
-    } else if (
-      aadhaarNumber
-    ) {
-      if (
-        aadhaarNumber.length !== 12
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Aadhaar number must contain 12 digits",
-        });
-      }
-
-      courier.documents.aadhaar.documentNumber =
-        aadhaarNumber;
-
-      courier.documents.aadhaar.verified =
-        false;
-
-      courier.verificationStatus =
-        "under_review";
-
-      courier.verifiedAt = null;
-      courier.verifiedBy = null;
+      courier.isActive = false;
+      courier.status = "offline";
+      courier.isLocationSharing = false;
     }
 
-    /* =========================
-       DRIVING LICENCE
-       NEVER REQUIRED FOR CYCLE
-    ========================= */
-
-    if (
-      nextVehicleType === "Cycle"
-    ) {
-      courier.documents.drivingLicense = {
-        documentUrl: "",
-        documentNumber: "",
-        uploadedAt: null,
-        verified: false,
-      };
-    } else {
-      const licenseFile =
-        files?.drivingLicense?.[0];
-
-      const licenseNumber =
-        normalizeDrivingLicenseNumber(
-          body.drivingLicenseNumber
-        );
-
-      if (licenseFile) {
-        const url =
-          getUploadedFileUrl(
-            licenseFile
-          );
-
-        if (!url) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Unable to save Driving Licence document",
-          });
-        }
-
-        if (!licenseNumber) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Driving Licence number is required when uploading a new Driving Licence",
-          });
-        }
-
-        courier.documents.drivingLicense =
-          {
-            documentUrl: url,
-            documentNumber:
-              licenseNumber,
-            uploadedAt:
-              new Date(),
-            verified: false,
-          };
-
-        courier.verificationStatus =
-          "under_review";
-
-        courier.verifiedAt = null;
-        courier.verifiedBy = null;
-        courier.rejectionReason = "";
-        courier.rejectedAt = null;
-        courier.rejectedBy = null;
-      } else if (
-        licenseNumber
-      ) {
-        courier.documents.drivingLicense.documentNumber =
-          licenseNumber;
-
-        courier.documents.drivingLicense.verified =
-          false;
-
-        courier.verificationStatus =
-          "under_review";
-
-        courier.verifiedAt = null;
-        courier.verifiedBy = null;
-      }
-    }
-
-    /* =========================
-       BASIC FIELDS
-    ========================= */
-
-    Object.keys(payload).forEach(
-      (key) => {
-        if (
-          key !== "documents" &&
-          payload[key] !== undefined
-        ) {
-          courier[key] =
-            payload[key];
-        }
-      }
-    );
-
-    /* A Cycle never stores a vehicle number. */
-    if (
-      nextVehicleType === "Cycle"
-    ) {
+    if (nextVehicleType === "Cycle") {
       courier.vehicleNumber = "";
     }
 
-    /* Location sharing should never be
-       manually enabled for an inactive courier. */
-    if (
-      courier.isActive !== true
-    ) {
-      courier.isLocationSharing =
-        false;
-
-      courier.status =
-        "offline";
-    }
-
-    /* Unverified couriers cannot be available. */
-    if (
-      courier.verificationStatus !==
-        "verified" &&
-      (
-        courier.status ===
-          "available" ||
-        courier.status ===
-          "busy"
-      )
-    ) {
-      courier.status =
-        "offline";
+    if (courier.isActive !== true || courier.verificationStatus !== "verified") {
+      courier.status = "offline";
+      courier.isLocationSharing = false;
     }
 
     await courier.save();
 
     return res.status(200).json({
       success: true,
-      message:
-        "Courier updated successfully",
-      courier:
-        sanitizeCourier(
-          courier
-        ),
+      message: "Courier profile updated successfully",
+      courier: sanitizeCourier(courier),
     });
   } catch (error) {
-    return sendServerError(
-      res,
-      error,
-      "Update Courier Error"
-    );
+    return sendServerError(res, error, "Update Courier Error");
   }
 };
 
@@ -1322,7 +972,9 @@ export const deleteCourier =
       }
 
       const courier =
-        await Courier.findById(id);
+        await Courier.findById(id).select(
+          "+documents.aadhaar.publicId +documents.drivingLicense.publicId"
+        );
 
       if (!courier) {
         return res.status(404).json({
@@ -1407,7 +1059,9 @@ export const enableCourier =
       }
 
       const courier =
-        await Courier.findById(id);
+        await Courier.findById(id).select(
+          "+documents.aadhaar.publicId +documents.drivingLicense.publicId"
+        );
 
       if (!courier) {
         return res.status(404).json({
@@ -1464,149 +1118,10 @@ export const enableCourier =
 ========================================================= */
 
 export const uploadCourierDocuments = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    if (!isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: "Invalid courier ID" });
-    }
-
-    // Controller-level authorization is defense in depth; route middleware must also protect this endpoint.
-    if (!isAdmin(req) && !isCourier(req)) {
-      return res.status(403).json({
-        success: false,
-        message: "Only admin or courier can upload documents",
-      });
-    }
-
-    const courier = await Courier.findById(id);
-    if (!courier) {
-      return res.status(404).json({ success: false, message: "Courier not found" });
-    }
-
-    if (isCourier(req) && String(courier.userId) !== String(req.user?._id)) {
-      return res.status(403).json({
-        success: false,
-        message: "You can only upload your own documents",
-      });
-    }
-
-    const files = req.files || {};
-    const allowedFileFields = new Set(["aadhaar", "drivingLicense"]);
-    if (Object.keys(files).some((field) => !allowedFileFields.has(field))) {
-      return res.status(400).json({ success: false, message: "Unexpected document upload field" });
-    }
-
-    const aadhaarFile = files.aadhaar?.[0];
-    const licenseFile = files.drivingLicense?.[0];
-
-    const aadhaarFileError = validateCourierDocumentFile(aadhaarFile);
-    if (aadhaarFileError) {
-      return res.status(400).json({ success: false, message: aadhaarFileError });
-    }
-    const licenseFileError = validateCourierDocumentFile(licenseFile);
-    if (licenseFileError) {
-      return res.status(400).json({ success: false, message: licenseFileError });
-    }
-
-    const aadhaarNumber = normalizeAadhaarNumber(req.body?.aadhaarNumber);
-    const licenseNumber = normalizeDrivingLicenseNumber(req.body?.drivingLicenseNumber);
-
-    if (!aadhaarFile && !courier.documents?.aadhaar?.documentUrl) {
-      return res.status(400).json({ success: false, message: "Aadhaar card is required" });
-    }
-    if (aadhaarFile && aadhaarNumber.length !== 12) {
-      return res.status(400).json({
-        success: false,
-        message: "Valid 12-digit Aadhaar number is required",
-      });
-    }
-    if (
-      courier.vehicleType !== "Cycle" &&
-      !licenseFile &&
-      !courier.documents?.drivingLicense?.documentUrl
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Driving Licence is required for this vehicle type",
-      });
-    }
-    if (courier.vehicleType !== "Cycle" && licenseFile && !licenseNumber) {
-      return res.status(400).json({
-        success: false,
-        message: "Driving Licence number is required",
-      });
-    }
-    if (courier.vehicleType === "Cycle" && licenseFile) {
-      return res.status(400).json({
-        success: false,
-        message: "Driving Licence upload is not required for cycle couriers",
-      });
-    }
-
-    if (aadhaarFile) {
-      const aadhaarUrl = getUploadedFileUrl(aadhaarFile);
-      if (!aadhaarUrl) {
-        return res.status(400).json({
-          success: false,
-          message: "Unable to save Aadhaar document",
-        });
-      }
-      courier.documents.aadhaar = {
-        ...(courier.documents?.aadhaar?.toObject?.() || courier.documents?.aadhaar || {}),
-        documentUrl: aadhaarUrl,
-        documentNumber: aadhaarNumber,
-        uploadedAt: new Date(),
-        verified: false,
-      };
-    }
-
-    if (courier.vehicleType === "Cycle") {
-      courier.documents.drivingLicense = {
-        documentUrl: "",
-        documentNumber: "",
-        uploadedAt: null,
-        verified: false,
-      };
-    } else if (licenseFile) {
-      const licenseUrl = getUploadedFileUrl(licenseFile);
-      if (!licenseUrl) {
-        return res.status(400).json({
-          success: false,
-          message: "Unable to save Driving Licence document",
-        });
-      }
-      courier.documents.drivingLicense = {
-        ...(courier.documents?.drivingLicense?.toObject?.() || courier.documents?.drivingLicense || {}),
-        documentUrl: licenseUrl,
-        documentNumber: licenseNumber,
-        uploadedAt: new Date(),
-        verified: false,
-      };
-    }
-
-
-    // Resubmitted documents always require fresh admin review and disable courier activity.
-    courier.verificationStatus = "under_review";
-    courier.rejectionReason = "";
-    courier.rejectedAt = null;
-    courier.rejectedBy = null;
-    courier.verifiedAt = null;
-    courier.verifiedBy = null;
-    courier.status = "offline";
-    courier.isLocationSharing = false;
-
-    await courier.save();
-
-
-    return res.status(200).json({
-      success: true,
-      message: "Documents uploaded successfully. Courier verification is under review.",
-      courier: sanitizeCourier(courier),
-    });
-  } catch (error) {
-    return sendServerError(res, error, "Upload Courier Documents Error");
-  }
+  return res.status(410).json({
+    success: false,
+    message: "KYC uploads must use the private /documents/me endpoint.",
+  });
 };
 
 /* =========================================================
@@ -1614,273 +1129,23 @@ export const uploadCourierDocuments = async (req, res) => {
    ADMIN ONLY
 ========================================================= */
 
-export const getCourierVerification =
-  async (req, res) => {
-    try {
-      if (!isAdmin(req)) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Admin access only",
-        });
-      }
-
-      const { id } =
-        req.params;
-
-      if (
-        !isValidObjectId(id)
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid courier ID",
-        });
-      }
-
-      const courier =
-        await Courier.findById(id)
-          .select(
-            "+documents.aadhaar.documentNumber +documents.drivingLicense.documentNumber"
-          )
-          .lean();
-
-      if (!courier) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "Courier not found",
-        });
-      }
-
-      return res.status(200).json({
-        success: true,
-
-        verification: {
-          courierId:
-            courier._id,
-
-          name:
-            courier.name,
-
-          phone:
-            courier.phone,
-
-          photo:
-            courier.photo || "",
-
-          vehicleType:
-            courier.vehicleType,
-
-          vehicleNumber:
-            courier.vehicleNumber,
-
-          verificationStatus:
-            courier.verificationStatus,
-
-          documents: {
-            aadhaar: {
-              documentUrl:
-                courier.documents
-                  ?.aadhaar
-                  ?.documentUrl ||
-                "",
-
-              documentNumber:
-                courier.documents
-                  ?.aadhaar
-                  ?.documentNumber ||
-                "",
-
-              uploadedAt:
-                courier.documents
-                  ?.aadhaar
-                  ?.uploadedAt ||
-                null,
-
-              verified:
-                courier.documents
-                  ?.aadhaar
-                  ?.verified === true,
-            },
-
-            ...(courier.vehicleType === "Cycle"
-              ? {}
-              : {
-                  drivingLicense: {
-                    documentUrl:
-                      courier.documents
-                        ?.drivingLicense
-                        ?.documentUrl ||
-                      "",
-
-                    documentNumber:
-                      courier.documents
-                        ?.drivingLicense
-                        ?.documentNumber ||
-                      "",
-
-                    uploadedAt:
-                      courier.documents
-                        ?.drivingLicense
-                        ?.uploadedAt ||
-                      null,
-
-                    verified:
-                      courier.documents
-                        ?.drivingLicense
-                        ?.verified === true,
-                  },
-                }),
-          },
-
-          verificationNote:
-            courier.verificationNote ||
-            "",
-
-          rejectionReason:
-            courier.rejectionReason ||
-            "",
-
-          verifiedAt:
-            courier.verifiedAt ||
-            null,
-
-          rejectedAt:
-            courier.rejectedAt ||
-            null,
-        },
-      });
-    } catch (error) {
-      return sendServerError(
-        res,
-        error,
-        "Get Courier Verification Error"
-      );
-    }
-  };
+export const getCourierVerification = async (req, res) => {
+  return res.status(410).json({
+    success: false,
+    message: "Use the admin KYC queue and private preview endpoints.",
+  });
+};
 
 /* =========================================================
    VERIFY COURIER
    ADMIN ONLY
 ========================================================= */
 
-export const verifyCourier = async (
-  req,
-  res
-) => {
-  try {
-    courierDebug("VERIFY START", {
-      courierId: req.params?.id,
-      adminId: req.user?._id,
-      body: req.body,
-    });
-    if (!isAdmin(req)) {
-      return res.status(403).json({
-        success: false,
-        message: "Admin access only",
-      });
-    }
-
-    const { id } = req.params;
-
-    if (!isValidObjectId(id)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid courier ID",
-      });
-    }
-
-    const courier =
-      await Courier.findById(id);
-
-    if (!courier) {
-      return res.status(404).json({
-        success: false,
-        message: "Courier not found",
-      });
-    }
-
-    if (!hasAadhaar(courier)) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Aadhaar card is required before verification",
-      });
-    }
-
-    if (
-      courier.vehicleType !== "Cycle" &&
-      !hasDrivingLicense(courier)
-    ) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Driving Licence is required before verification",
-      });
-    }
-
-    courier.documents.aadhaar.verified =
-      true;
-
-    if (
-      courier.vehicleType === "Cycle"
-    ) {
-      courier.documents.drivingLicense = {
-        documentUrl: "",
-        documentNumber: "",
-        uploadedAt: null,
-        verified: false,
-      };
-    } else {
-      courier.documents.drivingLicense.verified =
-        true;
-    }
-
-    courier.verificationStatus =
-      "verified";
-
-    courier.verifiedAt =
-      new Date();
-
-    courier.verifiedBy =
-      req.user._id;
-
-    courier.rejectionReason = "";
-    courier.rejectedAt = null;
-    courier.rejectedBy = null;
-
-    courier.verificationNote =
-      normalizeText(
-        req.body?.verificationNote,
-        MAX_NOTE_LENGTH
-      );
-
-    if (
-      courier.status === "suspended"
-    ) {
-      courier.status =
-        "offline";
-    }
-
-    await courier.save();
-
-    return res.status(200).json({
-      success: true,
-      message:
-        "Courier verified successfully",
-      courier:
-        sanitizeCourier(
-          courier
-        ),
-    });
-  } catch (error) {
-    return sendServerError(
-      res,
-      error,
-      "Verify Courier Error"
-    );
-  }
+export const verifyCourier = async (req, res) => {
+  return res.status(410).json({
+    success: false,
+    message: "Use individual document review and final KYC approval endpoints.",
+  });
 };
 
 /* =========================================================
@@ -1888,243 +1153,23 @@ export const verifyCourier = async (
    ADMIN ONLY
 ========================================================= */
 
-export const rejectCourier =
-  async (req, res) => {
-    try {
-      courierDebug("REJECT START", {
-        courierId: req.params?.id,
-        adminId: req.user?._id,
-        hasReason: Boolean(req.body?.rejectionReason || req.body?.reason),
-      });
-      if (!isAdmin(req)) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "Admin access only",
-        });
-      }
-
-      const { id } =
-        req.params;
-
-      if (
-        !isValidObjectId(id)
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid courier ID",
-        });
-      }
-
-      const reason =
-        normalizeText(
-          req.body?.rejectionReason ??
-            req.body?.reason,
-          MAX_REJECTION_REASON_LENGTH
-        );
-
-      /*
-        Rejection reason is mandatory.
-      */
-
-      if (!reason) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Rejection reason is required",
-        });
-      }
-
-      if (reason.length < 5) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Rejection reason must be at least 5 characters",
-        });
-      }
-
-      const courier =
-        await Courier.findById(id);
-
-      if (!courier) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "Courier not found",
-        });
-      }
-
-      courier.verificationStatus =
-        "rejected";
-
-      courier.rejectionReason =
-        reason;
-
-      courier.rejectedAt =
-        new Date();
-
-      courier.rejectedBy =
-        req.user._id;
-
-      courier.verifiedAt = null;
-
-      courier.verifiedBy = null;
-
-      if (
-        courier.documents?.aadhaar
-      ) {
-        courier.documents.aadhaar.verified =
-          false;
-      }
-
-      if (
-        courier.documents
-          ?.drivingLicense
-      ) {
-        courier.documents.drivingLicense.verified =
-          false;
-      }
-
-      /*
-        Rejected courier cannot
-        receive deliveries.
-      */
-
-      courier.status =
-        "offline";
-
-      courier.isLocationSharing =
-        false;
-
-      await courier.save();
-
-      return res.status(200).json({
-        success: true,
-        message:
-          "Courier rejected successfully",
-        rejectionReason:
-          courier.rejectionReason,
-        courier:
-          sanitizeCourier(
-            courier
-          ),
-      });
-    } catch (error) {
-      return sendServerError(
-        res,
-        error,
-        "Reject Courier Error"
-      );
-    }
-  };
+export const rejectCourier = async (req, res) => {
+  return res.status(410).json({
+    success: false,
+    message: "Use the admin KYC rejection endpoint.",
+  });
+};
 
 /* =========================================================
    RESUBMIT VERIFICATION
 ========================================================= */
 
-export const resubmitCourierVerification =
-  async (req, res) => {
-    try {
-      const { id } =
-        req.params;
-
-      if (
-        !isValidObjectId(id)
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid courier ID",
-        });
-      }
-
-      const courier =
-        await Courier.findById(id);
-
-      if (!courier) {
-        return res.status(404).json({
-          success: false,
-          message:
-            "Courier not found",
-        });
-      }
-
-      if (!isAdmin(req) && (!isCourier(req) || String(courier.userId) !== String(req.user?._id))) {
-        return res.status(403).json({
-          success: false,
-          message: "You can only resubmit your own verification",
-        });
-      }
-
-      if (
-        !hasAadhaar(courier)
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Aadhaar card is required",
-        });
-      }
-
-      if (
-        courier.vehicleType !== "Cycle" &&
-        !hasDrivingLicense(courier)
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Driving Licence is required for this vehicle type",
-        });
-      }
-
-      courier.verificationStatus =
-        "under_review";
-
-      courier.documents.aadhaar.verified =
-        false;
-
-      if (courier.vehicleType === "Cycle") {
-        courier.documents.drivingLicense = {
-          documentUrl: "",
-          documentNumber: "",
-          uploadedAt: null,
-          verified: false,
-        };
-      } else {
-        courier.documents.drivingLicense.verified =
-          false;
-      }
-
-      courier.rejectionReason = "";
-
-      courier.rejectedAt = null;
-
-      courier.rejectedBy = null;
-
-      courier.verifiedAt = null;
-
-      courier.verifiedBy = null;
-
-      await courier.save();
-
-      return res.status(200).json({
-        success: true,
-        message:
-          "Courier verification resubmitted successfully",
-        courier:
-          sanitizeCourier(
-            courier
-          ),
-      });
-    } catch (error) {
-      return sendServerError(
-        res,
-        error,
-        "Resubmit Courier Verification Error"
-      );
-    }
-  };
+export const resubmitCourierVerification = async (req, res) => {
+  return res.status(410).json({
+    success: false,
+    message: "Resubmit documents through the private /documents/me endpoint.",
+  });
+};
 
 /* =========================================================
    SET COURIER AVAILABLE
@@ -2292,10 +1337,10 @@ export const updateCourierLocation = async (req, res) => {
       });
     }
 
-    if (courier.verificationStatus !== "verified") {
+    if (!isCourierVerified(courier)) {
       return res.status(403).json({
         success: false,
-        message: "Courier verification required.",
+        message: "Courier verification and required KYC documents are required.",
       });
     }
 
@@ -2390,10 +1435,10 @@ export const startLocationSharing = async (req, res) => {
       });
     }
 
-    if (courier.verificationStatus !== "verified") {
+    if (!isCourierVerified(courier)) {
       return res.status(403).json({
         success: false,
-        message: "Your courier account is not verified.",
+        message: "Your courier account and required KYC documents are not verified.",
       });
     }
 
@@ -2410,7 +1455,12 @@ export const startLocationSharing = async (req, res) => {
         message: "Suspended couriers cannot share location.",
       });
     }
-
+   if (!["available", "busy"].includes(courier.status)) {
+  return res.status(403).json({
+    success: false,
+    message: "Go online before starting location sharing.",
+  });
+}
     courier.isLocationSharing = true;
     courier.locationUpdatedAt = new Date();
 
@@ -2670,7 +1720,9 @@ export const suspendCourier =
       }
 
       const courier =
-        await Courier.findById(id);
+        await Courier.findById(id).select(
+          "+documents.aadhaar.publicId +documents.drivingLicense.publicId"
+        );
 
       if (!courier) {
         return res.status(404).json({
@@ -2722,7 +1774,9 @@ export const reactivateCourier =
         req.params;
 
       const courier =
-        await Courier.findById(id);
+        await Courier.findById(id).select(
+          "+documents.aadhaar.publicId +documents.drivingLicense.publicId"
+        );
 
       if (!courier) {
         return res.status(404).json({
@@ -2792,7 +1846,9 @@ export const canCourierReceiveOrder = async (req, res) => {
       });
     }
 
-    const courier = await Courier.findById(id);
+    const courier = await Courier.findById(id).select(
+      "+documents.aadhaar.publicId +documents.drivingLicense.publicId"
+    );
 
     if (!courier) {
       return res.status(404).json({
@@ -2804,10 +1860,10 @@ export const canCourierReceiveOrder = async (req, res) => {
     let eligible = true;
     let reason = "Courier is eligible to receive deliveries.";
 
-    if (courier.verificationStatus !== "verified") {
-      eligible = false;
-      reason = "Courier verification is not completed.";
-    } else if (!courier.isActive) {
+   if (!isCourierVerified(courier)) {
+  eligible = false;
+  reason = "Courier verification or required documents are incomplete.";
+} else if (!courier.isActive) {
       eligible = false;
       reason = "Courier account is inactive.";
     } else if (courier.status === "suspended") {

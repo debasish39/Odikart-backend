@@ -10,6 +10,7 @@ import firebaseAuth from "../config/firebaseAdmin.js";
 import Referral from "../models/Referral.js";
 import generateReferralCode from "../utils/generateReferralCode.js";
 import Notification from "../models/Notification.js";
+import Courier from "../models/Courier.js";
 /* =========================================================
    SECURITY CONFIGURATION
 ========================================================= */
@@ -1036,10 +1037,10 @@ export const verifySignupOTP =
         email
       );
 
-      const token =
-        generateToken(
-          user
-        );
+    const token = generateToken(
+  user,
+  user.activeMode || (user.role === "seller" ? "seller" : "customer")
+);
 
       return res.status(200).json({
         success: true,
@@ -1519,24 +1520,25 @@ export const signinWithPassword =
    FIREBASE PHONE LOGIN
 ========================================================= */
 
+
 export const firebasePhoneLogin = async (req, res) => {
   const requestStartedAt = Date.now();
+
   authDebug("firebase_phone_login.request_received", {
     method: req.method,
     path: req.originalUrl?.split("?")[0] || req.path,
     app: String(req.body?.app || "customer").trim().toLowerCase(),
     hasAuthorizationHeader: Boolean(req.headers.authorization),
-    hasBearerPrefix: String(req.headers.authorization || "").startsWith("Bearer "),
   });
 
   try {
-    // 1) Read and validate the Firebase ID token.
+    // =========================================
+    // 1. VALIDATE FIREBASE TOKEN
+    // =========================================
+
     const authHeader = req.headers.authorization || "";
+
     if (!authHeader.startsWith("Bearer ")) {
-      authDebug("firebase_phone_login.rejected", {
-        stage: "authorization_header",
-        reason: "missing_bearer_token",
-      });
       return res.status(401).json({
         success: false,
         message: "Firebase ID token is required",
@@ -1544,46 +1546,43 @@ export const firebasePhoneLogin = async (req, res) => {
     }
 
     const firebaseToken = authHeader.slice(7).trim();
+
     if (!firebaseToken) {
-      authDebug("firebase_phone_login.rejected", {
-        stage: "authorization_header",
-        reason: "empty_bearer_token",
-      });
       return res.status(401).json({
         success: false,
         message: "Firebase ID token is required",
       });
     }
 
-    const app = String(req.body?.app || "customer").trim().toLowerCase();
-    if (!["customer", "seller"].includes(app)) {
-      authDebug("firebase_phone_login.rejected", {
-        stage: "application_validation",
-        app,
-      });
+    // =========================================
+    // 2. VALIDATE APPLICATION
+    // =========================================
+
+    const app = String(req.body?.app || "customer")
+      .trim()
+      .toLowerCase();
+
+    if (!["customer", "seller", "courier"].includes(app)) {
       return res.status(400).json({
         success: false,
         message: "Invalid application",
       });
     }
 
+    // =========================================
+    // 3. VERIFY FIREBASE TOKEN
+    // =========================================
+
     let decodedToken;
+
     try {
-      authDebug("firebase_phone_login.firebase_token_verification_started", { app });
       decodedToken = await firebaseAuth.verifyIdToken(firebaseToken);
-      authDebug("firebase_phone_login.firebase_token_verified", {
-        app,
-        hasUid: Boolean(decodedToken?.uid),
-        hasPhoneClaim: Boolean(decodedToken?.phone_number),
-        hasEmailClaim: Boolean(decodedToken?.email),
-        emailVerifiedClaim: decodedToken?.email_verified === true,
-      });
     } catch (error) {
-      // Never log the Firebase ID token itself.
-      console.error("[AUTH DEBUG] Firebase token verification failed:", {
+      console.error("Firebase token verification failed:", {
         code: error?.code || null,
-        message: error?.message || "Unknown Firebase Admin verification error",
+        message: error?.message || "Unknown Firebase error",
       });
+
       return res.status(401).json({
         success: false,
         message: "Invalid or expired Firebase token",
@@ -1593,118 +1592,162 @@ export const firebasePhoneLogin = async (req, res) => {
     const firebaseUid = decodedToken.uid;
     const phone = decodedToken.phone_number || "";
     const firebaseEmail = decodedToken.email || null;
-    const firebaseEmailVerified = decodedToken.email_verified === true;
+    const firebaseEmailVerified =
+      decodedToken.email_verified === true;
 
     if (!firebaseUid || !phone) {
-      authDebug("firebase_phone_login.rejected", {
-        stage: "decoded_claim_validation",
-        hasUid: Boolean(firebaseUid),
-        hasPhone: Boolean(phone),
-      });
       return res.status(401).json({
         success: false,
         message: "Verified Firebase user or phone number is missing",
       });
     }
 
-    authDebug("firebase_phone_login.account_lookup_started", {
-      app,
-      maskedPhone: maskPhone(phone),
-    });
+    // =========================================
+    // 4. FIND EXISTING USER
+    // =========================================
 
-    // 2) Find by Firebase UID first, then by the verified E.164 phone.
-    // Do not filter deleted accounts out here: that could create a duplicate
-    // account for a phone number belonging to a deleted account.
     let user = await User.findOne({ firebaseUid });
-    let matchedBy = user ? "firebaseUid" : "phone";
+
+    const matchedBy = user ? "firebaseUid" : "phone";
+
     if (!user) {
       user = await User.findOne({ phone });
     }
+
+    const normalizedRole = String(user?.role || "")
+      .trim()
+      .toLowerCase();
 
     authDebug("firebase_phone_login.account_lookup_completed", {
       app,
       foundUser: Boolean(user),
       matchedBy: user ? matchedBy : "none",
-      role: user?.role || null,
-      sellerStatus: user?.sellerStatus || null,
-      isBlocked: Boolean(user?.isBlocked),
-      isDeleted: Boolean(user?.isDeleted),
+      role: normalizedRole || null,
+      maskedPhone: maskPhone(phone),
     });
 
-    // 3) Reject blocked/deleted accounts before changing any fields.
+    // =========================================
+    // 5. ACCOUNT STATUS
+    // =========================================
+
     if (user?.isDeleted) {
-      authDebug("firebase_phone_login.rejected", { stage: "account_status", reason: "deleted" });
       return res.status(403).json({
         success: false,
-        message: "This account has been deleted. Contact support if you believe this is a mistake.",
+        message: "This account has been deleted.",
       });
     }
+
     if (user?.isBlocked) {
-      authDebug("firebase_phone_login.rejected", { stage: "account_status", reason: "blocked" });
       return res.status(403).json({
         success: false,
-        message: "This account is blocked",
+        message: "This account is blocked.",
       });
     }
 
-    // 4) Never create a customer account from the seller app.
-    if (!user && app === "seller") {
-      authDebug("firebase_phone_login.rejected", { stage: "seller_account_check", reason: "no_seller_account" });
-      return res.status(403).json({
-        success: false,
-        message: "No seller account is associated with this phone number. Register as a seller first.",
-      });
-    }
+    // =========================================
+    // 6. APPLICATION ACCESS
+    // =========================================
 
-    // 5) Access checks: one account may use Customer + Seller modes.
-    // Customer mode is available to every non-admin account, including approved sellers.
-    const normalizedRole = String(user?.role || "").trim().toLowerCase();
     const isAdmin = normalizedRole === "admin";
 
-    if (user && app === "customer" && isAdmin) {
-      authDebug("firebase_phone_login.rejected", {
-        stage: "customer_access_check",
-        app,
-        role: user.role,
-      });
+    // Seller login requires an existing seller account.
+    if (!user && app === "seller") {
       return res.status(403).json({
         success: false,
-        message: "Admin accounts cannot access the customer application.",
+        message:
+          "No seller account is associated with this phone number.",
+      });
+    }
+
+    // Customer access restrictions.
+    if (
+      user &&
+      app === "customer" &&
+      (isAdmin || normalizedRole === "courier")
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "This account cannot access the customer application.",
         role: user.role,
       });
     }
 
-    // Seller mode is based on seller approval, not the legacy role field.
-    // This allows approved sellers to continue using Customer mode too.
-    if (user && app === "seller" && isAdmin) {
-      authDebug("firebase_phone_login.rejected", {
-        stage: "seller_access_check",
-        app,
-        role: user.role,
-      });
+    // Seller access restrictions.
+    if (
+      user &&
+      app === "seller" &&
+      (isAdmin || normalizedRole === "courier")
+    ) {
       return res.status(403).json({
         success: false,
-        message: "Admin accounts cannot access the seller application.",
+        message: "This account cannot access the seller application.",
         role: user.role,
       });
     }
 
-    if (user && app === "seller" && user.sellerStatus !== "approved") {
-      authDebug("firebase_phone_login.rejected", {
-        stage: "seller_approval_check",
+    // Existing seller approval requirement.
+    if (
+      user &&
+      app === "seller" &&
+      user.sellerStatus !== "approved"
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Seller account is not approved.",
         sellerStatus: user.sellerStatus || null,
-        sellerVerificationStatus: user.sellerInfo?.verification?.status || "pending",
-      });
-      return res.status(403).json({
-        success: false,
-        message: "Seller account is not approved",
-        sellerStatus: user.sellerStatus || null,
-        sellerVerificationStatus: user.sellerInfo?.verification?.status || "pending",
+        sellerVerificationStatus:
+          user.sellerInfo?.verification?.status || "pending",
       });
     }
 
-    // 6) If the verified phone is already linked to a different account,
-    // don't silently overwrite that account's phone/Firebase UID.
+    // =========================================
+    // 7. COURIER PROFILE ACCESS
+    // =========================================
+
+    let courierProfile = null;
+
+    if (user && app === "courier") {
+      // Admin accounts cannot use the courier application.
+      if (isAdmin) {
+        return res.status(403).json({
+          success: false,
+          message: "Admin accounts cannot access the courier application.",
+        });
+      }
+
+      // Find courier profile linked to this User.
+      courierProfile = await Courier.findOne({
+        userId: user._id,
+      });
+
+      // No courier profile: application is required.
+      // Existing User and Seller roles remain unchanged.
+      if (!courierProfile) {
+        authDebug("firebase_phone_login.courier_application_required", {
+          userId: String(user._id),
+          role: user.role,
+        });
+      } else {
+        if (!courierProfile.isActive) {
+          return res.status(403).json({
+            success: false,
+            message: "Your courier account is inactive.",
+          });
+        }
+
+        if (courierProfile.status === "suspended") {
+          return res.status(403).json({
+            success: false,
+            message: "Your courier account is suspended.",
+          });
+        }
+      }
+    }
+
+    // =========================================
+    // 8. PHONE OWNERSHIP CHECK
+    // =========================================
+
     if (user) {
       const phoneOwner = await User.findOne({
         phone,
@@ -1713,126 +1756,241 @@ export const firebasePhoneLogin = async (req, res) => {
       }).select("_id");
 
       if (phoneOwner) {
-        authDebug("firebase_phone_login.rejected", {
-          stage: "phone_uniqueness_check",
-          reason: "phone_linked_to_another_account",
-        });
         return res.status(409).json({
           success: false,
-          message: "This phone number is already associated with another account.",
+          message:
+            "This phone number is already associated with another account.",
         });
       }
     }
+
+    // =========================================
+    // 9. CREATE NEW USER IF REQUIRED
+    // =========================================
 
     let isNewUser = false;
 
-    // 7) Create only a new customer account.
     if (!user) {
-      const referralCode = normalizeString(req.body?.referralCode, 30).toUpperCase();
-      let referrer = null;
+      if (app === "courier") {
+        // Create a normal OdiKart User account.
+        // Courier profile is created only after application.
 
-      if (referralCode) {
-        referrer = await User.findOne({
-          "referral.referralCode": referralCode,
+        user = await User.create({
+          firebaseUid,
+          phone,
+          email: firebaseEmail,
+          provider: "firebase",
+
+          firstName: "",
+          lastName: "",
+          password: null,
+
+          // IMPORTANT:
+          // Do not assign courier role before application.
           role: "user",
-          isBlocked: { $ne: true },
-          isDeleted: { $ne: true },
+          activeMode: "courier",
+
+          isVerified: true,
+          isPhoneVerified: true,
+          isEmailVerified: Boolean(
+            firebaseEmail && firebaseEmailVerified
+          ),
+
+          lastLogin: new Date(),
         });
 
-        if (!referrer) {
-          authDebug("firebase_phone_login.rejected", {
-            stage: "referral_validation",
-            reason: "invalid_referral_code",
+        isNewUser = true;
+
+        await createWelcomeNotification(user);
+
+      } else if (app === "customer") {
+        const referralCode = normalizeString(
+          req.body?.referralCode,
+          30
+        ).toUpperCase();
+
+        let referrer = null;
+
+        if (referralCode) {
+          referrer = await User.findOne({
+            "referral.referralCode": referralCode,
+            role: "user",
+            isBlocked: { $ne: true },
+            isDeleted: { $ne: true },
           });
-          return res.status(400).json({
-            success: false,
-            message: "Invalid referral code",
-          });
+
+          if (!referrer) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid referral code",
+            });
+          }
         }
+
+        user = await User.create({
+          firebaseUid,
+          phone,
+          email: firebaseEmail,
+          provider: "firebase",
+
+          firstName: "",
+          lastName: "",
+          password: null,
+
+          role: "user",
+          activeMode: "customer",
+
+          isVerified: true,
+          isPhoneVerified: true,
+          isEmailVerified: Boolean(
+            firebaseEmail && firebaseEmailVerified
+          ),
+
+          lastLogin: new Date(),
+
+          referral: {
+            referralCode: generateReferralCode(),
+            referredBy: referrer?._id || null,
+          },
+        });
+
+        isNewUser = true;
+
+        await createWelcomeNotification(user);
       }
+    }
 
-      authDebug("firebase_phone_login.new_customer_creation_started", {
-        app,
-        hasReferralCode: Boolean(referralCode),
-      });
+    // =========================================
+    // 10. UPDATE EXISTING USER
+    // =========================================
 
-      user = await User.create({
-        firebaseUid,
-        phone,
-        email: firebaseEmail,
-        provider: "firebase",
-        firstName: "",
-        lastName: "",
-        password: null,
-        role: "user",
-        activeMode: "customer",
-        isVerified: true,
-        isPhoneVerified: true,
-        isEmailVerified: Boolean(firebaseEmail && firebaseEmailVerified),
-        lastLogin: new Date(),
-        referral: {
-          referralCode: generateReferralCode(),
-          referredBy: referrer?._id || null,
-        },
-      });
+    else {
+      // Never overwrite an existing user's role.
+      // Seller account and information remain untouched.
 
-      isNewUser = true;
-      await createWelcomeNotification(user);
-      authDebug("firebase_phone_login.new_customer_created", {
-        isNewUser,
-        role: user.role,
-      });
-    } else {
-      // Attach Firebase identity only after the account checks above pass.
-      // Do not overwrite an existing account's email from an unverified claim.
       user.firebaseUid = firebaseUid;
       user.phone = phone;
       user.provider = "firebase";
+
       user.isVerified = true;
       user.isPhoneVerified = true;
-      if (firebaseEmail && firebaseEmailVerified && !user.email) {
-        user.email = String(firebaseEmail).trim().toLowerCase();
+
+      // Update email only from a verified Firebase claim
+      // and only when the existing account has no email.
+      if (
+        firebaseEmail &&
+        firebaseEmailVerified &&
+        !user.email
+      ) {
+        user.email = String(firebaseEmail)
+          .trim()
+          .toLowerCase();
+
         user.isEmailVerified = true;
       }
+
       user.lastLogin = new Date();
-      authDebug("firebase_phone_login.existing_account_updated", {
-        role: user.role,
-        emailClaimPresent: Boolean(firebaseEmail),
-        emailClaimVerified: firebaseEmailVerified,
-      });
     }
 
-    // Store the selected interface only; it does not remove either account capability.
-    user.activeMode = app === "seller" ? "seller" : "customer";
+    // =========================================
+    // 11. SET APPLICATION MODE
+    // =========================================
+
+    if (app === "seller") {
+      user.activeMode = "seller";
+    } else if (app === "courier") {
+      user.activeMode = "courier";
+    } else {
+      user.activeMode = "customer";
+    }
+
     await user.save();
-    authDebug("firebase_phone_login.user_saved", { app, role: user.role });
+
+    // =========================================
+    // 12. GENERATE APPLICATION JWT
+    // =========================================
 
     const token = generateToken(user, app);
+
     authDebug("firebase_phone_login.success", {
       app,
       isNewUser,
       role: user.role,
+      courierProfileFound: Boolean(courierProfile),
       durationMs: Date.now() - requestStartedAt,
       tokenGenerated: Boolean(token),
     });
 
+    // =========================================
+    // 13. SUCCESS RESPONSE
+    // =========================================
+
     return res.status(200).json({
       success: true,
       message: "Phone login successful",
+
       token,
+
+      app,
       isNewUser,
       firebaseUid,
+
+      // Frontend uses this to display the application screen.
+      requiresCourierApplication:
+        app === "courier" && !courierProfile,
+
+      // Existing courier profile information.
+      courier: courierProfile
+        ? {
+            id: courierProfile._id,
+            verificationStatus:
+              courierProfile.verificationStatus,
+            status: courierProfile.status,
+            isActive: courierProfile.isActive,
+          }
+        : null,
+
+      // Existing account details for frontend.
       user: safeAuthResponse(user),
     });
+
   } catch (error) {
+    // =========================================
+    // 14. DUPLICATE FIREBASE UID
+    // =========================================
+
+    const isFirebaseUidDuplicate =
+      error?.code === 11000 &&
+      (
+        error?.keyPattern?.firebaseUid === 1 ||
+        Object.prototype.hasOwnProperty.call(
+          error?.keyValue || {},
+          "firebaseUid"
+        )
+      );
+
+    if (isFirebaseUidDuplicate) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This Firebase account is already linked to another account.",
+      });
+    }
+
     console.error("[AUTH DEBUG] Firebase Phone Login failed:", {
       code: error?.code || null,
       name: error?.name || null,
       message: error?.message || "Unknown error",
     });
-    return unexpectedError(res, error, "Firebase Phone Login Error");
+
+    return unexpectedError(
+      res,
+      error,
+      "Firebase Phone Login Error"
+    );
   }
 };
+
 
   /* =========================================================
    COMPLETE CUSTOMER PROFILE

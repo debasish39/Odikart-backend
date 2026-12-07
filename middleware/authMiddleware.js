@@ -1,4 +1,3 @@
-
 import jwt from "jsonwebtoken";
 import User from "../models/User.js";
 
@@ -31,7 +30,9 @@ export const authMiddleware = async (req, res, next) => {
       });
     }
 
-    const user = await User.findById(decoded.id).select("-password -otp -resetPasswordOTP");
+    const user = await User.findById(decoded.id).select(
+      "-password -otp -resetPasswordOTP",
+    );
 
     if (!user || user.isBlocked || user.isDeleted) {
       return res.status(401).json({
@@ -40,7 +41,11 @@ export const authMiddleware = async (req, res, next) => {
       });
     }
 
+    // Authenticated database account.
     req.user = user;
+
+    // Verified JWT claims, including the application scope.
+    req.auth = decoded;
 
     return next();
   } catch (error) {

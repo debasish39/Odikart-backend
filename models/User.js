@@ -124,33 +124,31 @@ const userSchema = new mongoose.Schema(
        ROLE
     ===================================== */
 
-    role: {
-      type: String,
-
-      enum: [
-        "user",
-        "seller",
-        "admin",
-      ],
-
-      default: "user",
-    },
+  role: {
+  type: String,
+  enum: [
+    "user",
+    "seller",
+    "admin",
+    "courier",
+  ],
+  default: "user",
+},
 
     /* =====================================
        ACTIVE MODE
     ===================================== */
 
-    activeMode: {
-      type: String,
-
-      enum: [
-        "customer",
-        "seller",
-        "admin",
-      ],
-
-      default: "customer",
-    },
+   activeMode: {
+  type: String,
+  enum: [
+    "customer",
+    "seller",
+    "admin",
+    "courier",
+  ],
+  default: "customer",
+},
 
     /* =====================================
        SELLER STATUS

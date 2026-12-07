@@ -26,6 +26,7 @@ import withdrawalRoutes from "./routes/withdrawalRoutes.js";
 import sellerSettingsRoutes from "./routes/sellerSettingsRoutes.js";
 import razorpayWebhookRoutes
   from "./routes/razorpayWebhookRoutes.js";
+import courierCompanyRoutes from "./routes/courierCompanyRoutes.js";
 
 import serviceabilityRoutes from "./routes/serviceabilityRoutes.js";
 import addressRoutes from "./routes/addressRoutes.js";
@@ -276,6 +277,8 @@ app.use(
 
 app.use("/api/serviceability", serviceabilityRoutes);
 app.use("/api/addresses",addressRoutes);
+
+app.use("/api/courier-companies", courierCompanyRoutes);
 /* =====================================================
    COUPONS
 ===================================================== */

@@ -7,6 +7,7 @@ import Order from "../models/Order.js";
 import Product from "../models/Product.js";
 import Coupon from "../models/Coupon.js";
 import Courier from "../models/Courier.js";
+import CourierCompany from "../models/CourierCompany.js";
 import User from "../models/User.js";
 
 import razorpay from "../utils/razorpay.js";
@@ -1230,6 +1231,11 @@ export const getOrders = async (req, res) => {
         createdAt: -1,
       })
       .populate("userId", "firstName lastName email phone image")
+      .populate({
+        path: "shipping.courierCompany",
+        select:
+          "name code logo website trackingUrl customerCareNumber estimatedDeliveryDays supportsCOD supportsReturn supportsInternational",
+      })
       .populate(
         "items.productId",
         "title slug images thumbnail brand category",
@@ -1331,6 +1337,11 @@ export const getSingleOrder = async (req, res) => {
         path: "shipping.courier",
         select:
           "name phone photo vehicleType vehicleNumber serviceAreas estimatedDeliveryMinutes verificationStatus status isActive currentLocation locationUpdatedAt isLocationSharing rating totalDeliveries successfulDeliveries showPhoneToCustomer",
+      })
+      .populate({
+        path: "shipping.courierCompany",
+        select:
+          "name code logo website trackingUrl customerCareNumber estimatedDeliveryDays supportsCOD supportsReturn supportsInternational",
       })
       .populate({
         path: "items.productId",
@@ -1542,6 +1553,11 @@ export const trackOrder = async (req, res) => {
         "shipping.courier",
         "name phone photo vehicleType vehicleNumber serviceAreas estimatedDeliveryMinutes verificationStatus status isActive currentLocation locationUpdatedAt isLocationSharing rating totalDeliveries successfulDeliveries showPhoneToCustomer",
       )
+      .populate({
+        path: "shipping.courierCompany",
+        select:
+          "name code logo website trackingUrl customerCareNumber estimatedDeliveryDays supportsCOD supportsReturn supportsInternational",
+      })
       .populate("items.productId", "title images thumbnail");
 
     if (!order) {
@@ -2724,14 +2740,14 @@ export const updateOrderStatus = async (req, res) => {
     ===================================================== */
 
     if (status === "Shipped") {
-      if (!order.shipping?.courier) {
-        return res.status(400).json({
-          success: false,
-
-          message: "Assign courier before shipping",
-        });
-      }
-
+     if (
+  !order.shipping?.courier &&
+  !order.shipping?.courierCompany
+) {
+  return res.status(400).json({
+    message: "Assign a courier or logistics company before shipping",
+  });
+}
       if (!order.shipping?.trackingNumber) {
         return res.status(400).json({
           success: false,
@@ -3100,6 +3116,50 @@ export const assignCourier = async (req, res) => {
 
     const order = await Order.findById(orderId);
 
+    /* =====================================================
+       COURIER ASSIGNMENT DEBUG
+       Helps compare the frontend snapshot with the
+       authoritative order document read by this API.
+       Do not log customer address, phone, or email.
+    ===================================================== */
+
+    console.log("\\n========== ODikart COURIER ASSIGNMENT DEBUG ==========");
+    console.log("Timestamp:", new Date().toISOString());
+    console.log("Process ID:", process.pid);
+    console.log("Database:", {
+      name: mongoose.connection?.name || "unknown",
+      host: mongoose.connection?.host || "unknown",
+      readyState: mongoose.connection?.readyState,
+    });
+    console.log("Request:", {
+      orderId: String(orderId),
+      courierId: String(courierId),
+      adminId: req.user?._id?.toString(),
+      adminRole: req.user?.role,
+    });
+
+    if (order) {
+      console.log("Order snapshot from database:", {
+        id: order._id?.toString(),
+        orderNumber: order.orderNumber,
+        status: order.status,
+        shippingCourier: order.shipping?.courier?.toString?.() || order.shipping?.courier || null,
+        courierName: order.shipping?.courierName || "",
+        trackingNumber: order.shipping?.trackingNumber || "",
+        assignedAt: order.shipping?.assignedAt || null,
+        statusHistory: (order.statusHistory || []).slice(-6).map((entry) => ({
+          status: entry.status,
+          date: entry.date,
+          updatedBy: entry.updatedBy?.toString?.() || entry.updatedBy || null,
+          remark: entry.remark || "",
+        })),
+      });
+    } else {
+      console.log("Order lookup result: NOT FOUND");
+    }
+
+    console.log("======================================================\\n");
+
     if (!order) {
       return res.status(404).json({
         success: false,
@@ -3113,6 +3173,19 @@ export const assignCourier = async (req, res) => {
     ===================================================== */
 
     if (order.status !== "Ready for Pickup") {
+      console.warn("[ODikart Courier Debug] Assignment blocked by database status:", {
+        orderId: order._id?.toString(),
+        orderNumber: order.orderNumber,
+        databaseStatus: order.status,
+        expectedStatus: "Ready for Pickup",
+        latestStatusHistory: (order.statusHistory || []).slice(-4).map((entry) => ({
+          status: entry.status,
+          date: entry.date,
+          updatedBy: entry.updatedBy?.toString?.() || entry.updatedBy || null,
+          remark: entry.remark || "",
+        })),
+      });
+
       return res.status(400).json({
         success: false,
         code: "ORDER_NOT_READY_FOR_PICKUP",
@@ -3213,11 +3286,17 @@ export const assignCourier = async (req, res) => {
        Backend owns outbound tracking generation.
     ===================================================== */
 
-    const trackingNumber = order.orderNumber
-      ? `ODK-TRK-${String(order.orderNumber).replace(/^ODK-/, "")}`
-      : `ODK-TRK-${Date.now()}`;
+    // Keep an existing logistics-company tracking number/URL.
+    // Generate OdiKart tracking only when no carrier tracking exists.
+    const trackingNumber =
+      String(order.shipping?.trackingNumber || "").trim() ||
+      (order.orderNumber
+        ? `ODK-TRK-${String(order.orderNumber).replace(/^ODK-/, "")}`
+        : `ODK-TRK-${Date.now()}`);
 
-    const trackingUrl = `${TRACK_ORDER_URL}/${encodeURIComponent(order.orderNumber || "")}`;
+    const trackingUrl =
+      String(order.shipping?.trackingUrl || "").trim() ||
+      `${TRACK_ORDER_URL}/${encodeURIComponent(order.orderNumber || "")}`;
 
     /* =====================================================
        10. ENSURE SHIPPING OBJECT
@@ -3270,14 +3349,67 @@ export const assignCourier = async (req, res) => {
     });
 
     /* =====================================================
-       14. SAVE ORDER
+       14. SAVE ORDER SAFELY
+       Use a conditional atomic update so a stale order document
+       cannot overwrite a newer status written by another request.
     ===================================================== */
-    console.log("📝 ABOUT TO SAVE ORDER", {
+
+    const previousStatus = "Ready for Pickup";
+
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        status: "Ready for Pickup",
+      },
+      {
+        $set: {
+          status: "Shipped",
+          "shipping.courier": courier._id,
+          "shipping.courierName": courier.name,
+          "shipping.trackingNumber": trackingNumber,
+          "shipping.trackingUrl": trackingUrl,
+          "shipping.assignedAt": new Date(),
+          ...(estimatedDate
+            ? { "shipping.estimatedDelivery": estimatedDate }
+            : {}),
+        },
+        $push: {
+          statusHistory: {
+            status: "Shipped",
+            date: new Date(),
+            updatedBy: req.user._id,
+            changedBy: req.user._id,
+            remark: `Courier assigned: ${courier.name}. Tracking: ${trackingNumber}`,
+          },
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+      },
+    );
+
+    console.log("📝 COURIER ORDER UPDATE RESULT", {
       orderId: order._id?.toString(),
-      oldStatus: order.status,
-      newStatus: order.status,
+      orderNumber: order.orderNumber,
+      previousStatus,
+      newStatus: updatedOrder?.status || null,
+      updated: Boolean(updatedOrder),
     });
-    await order.save();
+
+    if (!updatedOrder) {
+      return res.status(409).json({
+        success: false,
+        code: "ORDER_STATUS_CHANGED",
+        message:
+          "This order was updated by another request. Refresh the order and try again.",
+      });
+    }
+
+    // Use the fresh database document for notification and response.
+    order.status = updatedOrder.status;
+    order.shipping = updatedOrder.shipping;
+    order.statusHistory = updatedOrder.statusHistory;
 
     /* =====================================================
        15. MAKE COURIER BUSY
@@ -3344,6 +3476,195 @@ try {
       success: false,
       message: error.message || "Failed to assign courier",
       error: process.env.NODE_ENV === "development" ? error.message : undefined,
+    });
+  }
+};
+
+/* =========================================================
+   ASSIGN COURIER COMPANY
+   ADMIN ONLY
+
+   Assigns the logistics company independently from the
+   individual delivery partner. It intentionally does not
+   change order.status or shipping.courier.
+========================================================= */
+
+export const assignCourierCompany = async (req, res) => {
+  try {
+    if (!req.user || req.user.role !== "admin") {
+      return res.status(403).json({
+        success: false,
+        message: "Admin access required",
+      });
+    }
+
+    const { orderId } = req.params;
+    const {
+      courierCompanyId,
+      trackingNumber,
+      trackingUrl,
+      estimatedDelivery,
+    } = req.body || {};
+
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid order ID",
+      });
+    }
+
+    if (
+      !courierCompanyId ||
+      !mongoose.Types.ObjectId.isValid(courierCompanyId)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "A valid courier company ID is required",
+      });
+    }
+
+    const [order, company] = await Promise.all([
+      Order.findById(orderId),
+      CourierCompany.findById(courierCompanyId).select(
+        "name code logo website trackingUrl customerCareNumber estimatedDeliveryDays supportsCOD supportsReturn supportsInternational isActive",
+      ),
+    ]);
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found",
+      });
+    }
+
+    if (!company) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier company not found",
+      });
+    }
+
+    if (company.isActive !== true) {
+      return res.status(400).json({
+        success: false,
+        code: "COURIER_COMPANY_INACTIVE",
+        message: "This courier company is inactive",
+      });
+    }
+
+    let estimatedDate = null;
+
+    if (estimatedDelivery) {
+      const rawDate = String(estimatedDelivery).trim();
+
+      if (/^\\d{4}-\\d{2}-\\d{2}$/.test(rawDate)) {
+        const [year, month, day] = rawDate.split("-").map(Number);
+        estimatedDate = new Date(year, month - 1, day, 23, 59, 59);
+      } else {
+        estimatedDate = new Date(rawDate);
+      }
+
+      if (Number.isNaN(estimatedDate.getTime())) {
+        return res.status(400).json({
+          success: false,
+          code: "INVALID_ESTIMATED_DELIVERY",
+          message: "Invalid estimated delivery date",
+        });
+      }
+
+      if (estimatedDate < new Date()) {
+        return res.status(400).json({
+          success: false,
+          code: "ESTIMATED_DELIVERY_IN_PAST",
+          message: "Estimated delivery cannot be in the past",
+        });
+      }
+    } else if (Number(company.estimatedDeliveryDays) > 0) {
+      estimatedDate = new Date();
+      estimatedDate.setDate(
+        estimatedDate.getDate() + Number(company.estimatedDeliveryDays),
+      );
+    }
+
+    const cleanTrackingNumber = String(trackingNumber || "").trim();
+    const suppliedTrackingUrl = String(trackingUrl || "").trim();
+
+    // Prefer the tracking URL supplied for this shipment.
+    // The company's configured URL is a fallback only when a tracking
+    // number exists; append the encoded number if it is a URL template/base.
+    let resolvedTrackingUrl = suppliedTrackingUrl;
+
+    if (!resolvedTrackingUrl && cleanTrackingNumber && company.trackingUrl) {
+      const baseUrl = String(company.trackingUrl).trim();
+      resolvedTrackingUrl = baseUrl.includes("{trackingNumber}")
+        ? baseUrl.replace(
+            "{trackingNumber}",
+            encodeURIComponent(cleanTrackingNumber),
+          )
+        : baseUrl;
+    }
+
+    if (!order.shipping) {
+      order.shipping = {};
+    }
+
+    const previousCompanyName =
+      order.shipping.courierCompanyName || "";
+
+    order.shipping.courierCompany = company._id;
+    order.shipping.courierCompanyName = company.name;
+
+    // Only replace tracking values when new company tracking data is supplied.
+    if (cleanTrackingNumber) {
+      order.shipping.trackingNumber = cleanTrackingNumber;
+    }
+
+    if (resolvedTrackingUrl) {
+      order.shipping.trackingUrl = resolvedTrackingUrl;
+    }
+
+    if (estimatedDate) {
+      order.shipping.estimatedDelivery = estimatedDate;
+    }
+
+    appendStatusHistory(
+      order,
+      order.status,
+      req.user._id,
+      previousCompanyName
+        ? `Logistics company changed from ${previousCompanyName} to ${company.name}`
+        : `Logistics company assigned: ${company.name}`,
+    );
+
+    await order.save();
+
+    return res.status(200).json({
+      success: true,
+      message: previousCompanyName
+        ? "Courier company updated successfully"
+        : "Courier company assigned successfully",
+      courierCompany: {
+        _id: company._id,
+        name: company.name,
+        code: company.code,
+        logo: company.logo,
+        website: company.website,
+        trackingUrl: company.trackingUrl,
+        estimatedDeliveryDays: company.estimatedDeliveryDays,
+      },
+      order: {
+        _id: order._id,
+        orderNumber: order.orderNumber,
+        status: order.status,
+        shipping: order.shipping,
+      },
+    });
+  } catch (error) {
+    console.error("ASSIGN COURIER COMPANY ERROR:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Failed to assign courier company",
     });
   }
 };

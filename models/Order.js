@@ -733,38 +733,82 @@ const orderSchema = new mongoose.Schema(
     ===================================== */
 
     shipping: {
+      /*
+       * LOGISTICS COMPANY
+       * Example: JSK Express, Delhivery, Blue Dart.
+       * This is separate from the individual delivery partner below.
+       */
+      courierCompany: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "CourierCompany",
+        default: null,
+        index: true,
+      },
+
+      // Snapshot keeps the company name available if its profile changes.
+      courierCompanyName: {
+        type: String,
+        default: "",
+        trim: true,
+      },
+
+      /*
+       * INDIVIDUAL DELIVERY PARTNER
+       * Keep this reference unchanged for existing courier assignment flows.
+       */
       courier: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "Courier",
         default: null,
+        index: true,
       },
 
+      // Snapshot of the assigned individual courier's name.
       courierName: {
         type: String,
         default: "",
+        trim: true,
       },
 
+      /*
+       * TRACKING
+       * Use these existing fields for the logistics company's shipment
+       * tracking details. No duplicate tracking fields are needed.
+       */
       trackingNumber: {
         type: String,
         default: "",
+        trim: true,
         index: true,
       },
 
       trackingUrl: {
         type: String,
         default: "",
+        trim: true,
       },
 
+      // Timestamp recorded when an individual courier is assigned.
+      assignedAt: {
+        type: Date,
+        default: null,
+      },
+
+      // Expected delivery date supplied by the company or admin.
       estimatedDelivery: {
         type: Date,
+        default: null,
       },
 
+      // Shipment lifecycle timestamps.
       shippedAt: {
         type: Date,
+        default: null,
       },
 
       deliveredAt: {
         type: Date,
+        default: null,
       },
     },
 

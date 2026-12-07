@@ -1,18 +1,9 @@
-
 import Courier from "../models/Courier.js";
 import User from "../models/User.js";
 
-/**
- * POST /api/couriers/apply
- * A logged-in customer applies to become a delivery partner.
- *
- * Security:
- * - Requires authenticated user.
- * - Requires Firebase-verified phone.
- * - Phone is sourced from the database user, never from request body.
- * - Never auto-approves a courier.
- * - Prevents duplicate courier applications.
- */
+/* =========================================
+   CONFIGURATION
+========================================= */
 
 const ALLOWED_VEHICLE_TYPES = [
   "Bike",
@@ -29,9 +20,10 @@ const MAX_SERVICE_AREA_LENGTH = 80;
 const MAX_NAME_LENGTH = 100;
 const MAX_VEHICLE_NUMBER_LENGTH = 30;
 
-/**
- * Normalize service areas safely.
- */
+/* =========================================
+   NORMALIZE SERVICE AREAS
+========================================= */
+
 const normalizeServiceAreas = (serviceAreas) => {
   if (serviceAreas === undefined || serviceAreas === null) {
     return [];
@@ -66,33 +58,23 @@ const normalizeServiceAreas = (serviceAreas) => {
   }
 
   // Remove duplicate areas (case-insensitive).
-  const uniqueAreas = [
-    ...new Map(
-      normalized.map((area) => [
-        area.toLowerCase(),
-        area,
-      ])
-    ).values(),
+  return [
+    ...new Map(normalized.map((area) => [area.toLowerCase(), area])).values(),
   ];
-
-  return uniqueAreas;
 };
 
-/**
- * Safe courier response for application endpoints.
- * Never returns KYC documents, Aadhaar details, license details,
- * or internal admin notes.
- */
+/* =========================================
+   SAFE COURIER RESPONSE
+========================================= */
+
 const safeCourierApplication = (courier) => {
-  if (!courier) {
-    return null;
-  }
+  if (!courier) return null;
 
   return {
     id: courier._id,
-    userId: courier.userId,
     name: courier.name,
     phone: courier.phone,
+    photo: courier.photo || "",
     vehicleType: courier.vehicleType,
     vehicleNumber: courier.vehicleNumber,
     serviceAreas: courier.serviceAreas,
@@ -104,88 +86,121 @@ const safeCourierApplication = (courier) => {
     updatedAt: courier.updatedAt,
   };
 };
+/* =========================================
+   APPLY AS COURIER
+   POST /api/couriers/apply
 
-/**
- * POST /api/couriers/apply
- *
- * Logged-in customer applies to become a courier.
- */
+   Requirements:
+   - Authenticated account
+   - Non-admin account
+   - Active account
+   - Firebase-verified phone
+   - No existing courier profile
+========================================= */
+
 export const applyAsCourier = async (req, res) => {
   try {
+    // 1. AUTHENTICATION
+
     const userId = req.user?._id;
 
     if (!userId) {
       return res.status(401).json({
         success: false,
-        message: "Authentication required",
+        message: "Authentication required.",
       });
     }
+
+    // 2. FETCH USER ACCOUNT
+
+    const user = await User.findById(userId).select(
+      "_id phone isPhoneVerified role isBlocked isDeleted",
+    );
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "User account not found.",
+      });
+    }
+
+    // 3. ACCOUNT AVAILABILITY
+
+    if (user.isBlocked || user.isDeleted) {
+      return res.status(403).json({
+        success: false,
+        message: "Your account is unavailable.",
+      });
+    }
+
+    // Admin accounts cannot register as couriers.
+    if (user.role === "admin") {
+      return res.status(403).json({
+        success: false,
+        message: "Admin accounts cannot apply as couriers.",
+      });
+    }
+
+    // 4. REQUIRE VERIFIED PHONE
+
+    if (
+      user.isPhoneVerified !== true ||
+      typeof user.phone !== "string" ||
+      !user.phone.trim()
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Verified phone number required.",
+      });
+    }
+
+    // Phone comes from the authenticated database account.
+    const verifiedPhone = user.phone.trim();
+
+    // 5. READ REQUEST BODY
 
     const body = req.body || {};
 
-    const {
-      name,
-        vehicleType,
-      vehicleNumber,
-        serviceAreas,
-    } = body;
+    const { name, vehicleType, vehicleNumber, serviceAreas } = body;
 
-    // --------------------------------------------------
-    // 1. Validate name
-    // --------------------------------------------------
+    // 6. VALIDATE NAME
 
-    if (
-      typeof name !== "string" ||
-      !name.trim()
-    ) {
+    if (typeof name !== "string" || !name.trim()) {
       return res.status(400).json({
         success: false,
-        message: "Name is required",
+        message: "Name is required.",
       });
     }
 
-    const normalizedName = name
-      .trim()
-      .replace(/\s+/g, " ");
+    const normalizedName = name.trim().replace(/\s+/g, " ");
 
     if (normalizedName.length > MAX_NAME_LENGTH) {
       return res.status(400).json({
         success: false,
-        message: `Name cannot exceed ${MAX_NAME_LENGTH} characters`,
+        message: `Name cannot exceed ${MAX_NAME_LENGTH} characters.`,
       });
     }
 
-    // --------------------------------------------------
-    // 2. Validate vehicle type
-    // --------------------------------------------------
+    // 7. VALIDATE VEHICLE TYPE
 
     const selectedVehicleType = vehicleType || "Bike";
 
-    if (
-      !ALLOWED_VEHICLE_TYPES.includes(
-        selectedVehicleType
-      )
-    ) {
+    if (!ALLOWED_VEHICLE_TYPES.includes(selectedVehicleType)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid vehicle type",
+        message: "Invalid vehicle type.",
       });
     }
 
-    // --------------------------------------------------
-    // 3. Validate vehicle number
-    // --------------------------------------------------
+    // 8. VALIDATE VEHICLE NUMBER
 
     let normalizedVehicleNumber = "";
 
     if (selectedVehicleType !== "Cycle") {
-      if (
-        vehicleNumber !== undefined &&
-        typeof vehicleNumber !== "string"
-      ) {
+      if (vehicleNumber !== undefined && typeof vehicleNumber !== "string") {
         return res.status(400).json({
           success: false,
-          message: "Invalid vehicle number",
+          message: "Invalid vehicle number.",
         });
       }
 
@@ -194,24 +209,17 @@ export const applyAsCourier = async (req, res) => {
         .replace(/\s+/g, "")
         .toUpperCase();
 
-      if (
-        normalizedVehicleNumber.length >
-        MAX_VEHICLE_NUMBER_LENGTH
-      ) {
+      if (normalizedVehicleNumber.length > MAX_VEHICLE_NUMBER_LENGTH) {
         return res.status(400).json({
           success: false,
-          message: "Vehicle number is too long",
+          message: "Vehicle number is too long.",
         });
       }
     }
 
-    // --------------------------------------------------
-    // 4. Validate service areas
-    // --------------------------------------------------
+    // 9. VALIDATE SERVICE AREAS
 
-    const normalizedAreas = normalizeServiceAreas(
-      serviceAreas
-    );
+    const normalizedAreas = normalizeServiceAreas(serviceAreas);
 
     if (normalizedAreas === null) {
       return res.status(400).json({
@@ -221,9 +229,7 @@ export const applyAsCourier = async (req, res) => {
       });
     }
 
-    // --------------------------------------------------
-    // 5. Check existing courier application
-    // --------------------------------------------------
+    // 10. CHECK EXISTING APPLICATION
 
     const existingCourier = await Courier.findOne({
       userId,
@@ -232,148 +238,95 @@ export const applyAsCourier = async (req, res) => {
     if (existingCourier) {
       return res.status(409).json({
         success: false,
-        message: "You already have a courier application",
-        verificationStatus:
-          existingCourier.verificationStatus,
+        message: "You already have a courier application.",
+        verificationStatus: existingCourier.verificationStatus,
       });
     }
 
-    // --------------------------------------------------
-    // 6. Fetch authenticated User
-    // --------------------------------------------------
+    // 11. CREATE COURIER PROFILE
 
-    const user = await User.findById(userId).select(
-      "_id phone isPhoneVerified isVerified role isBlocked isDeleted"
-    );
+ const courier = await Courier.create({
+  userId,
+  name: normalizedName,
+  phone: verifiedPhone,
 
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: "User account not found",
-      });
-    }
+  vehicleType: selectedVehicleType,
 
-    // --------------------------------------------------
-    // 7. Require verified phone
-    // --------------------------------------------------
+  vehicleNumber:
+    selectedVehicleType === "Cycle"
+      ? ""
+      : normalizedVehicleNumber,
 
-    if (
-      user.isPhoneVerified !== true ||
-      typeof user.phone !== "string" ||
-      !user.phone.trim()
-    ) {
-      return res.status(403).json({
-        success: false,
-        message: "Verified phone number required",
-      });
-    }
+  serviceAreas: normalizedAreas,
 
-    // Phone is trusted because it comes from the authenticated
-    // User record and is verified through Firebase.
-    const verifiedPhone = user.phone.trim();
+  verificationStatus: "pending",
+  status: "offline",
+  isActive: false,
+  isLocationSharing: false,
 
-    // --------------------------------------------------
-    // 8. Create courier application
-    // --------------------------------------------------
+  documents: {
+    aadhaar: {
+      verified: false,
+    },
+    drivingLicense: {
+      verified: false,
+    },
+  },
+});
 
-    const courier = await Courier.create({
-      userId,
-
-      name: normalizedName,
-
-      // Never accept phone number from frontend.
-      phone: verifiedPhone,
-
-      vehicleType: selectedVehicleType,
-
-      vehicleNumber:
-        selectedVehicleType === "Cycle"
-          ? ""
-          : normalizedVehicleNumber,
-
-      serviceAreas: normalizedAreas,
-
-      // Applications are NEVER automatically approved.
-      verificationStatus: "pending",
-
-      status: "offline",
-
-      isActive: true,
-
-      documents: {
-        aadhaar: {
-          verified: false,
-        },
-        drivingLicense: {
-          verified: false,
-        },
-      },
-    });
-
-    // --------------------------------------------------
-    // 9. Safe response
-    // --------------------------------------------------
+    // 12. SEND SAFE RESPONSE
 
     return res.status(201).json({
       success: true,
       message:
-        "Delivery partner application submitted successfully",
+        "Courier application submitted successfully. Please wait for admin verification.",
+
       courier: {
         id: courier._id,
         name: courier.name,
         vehicleType: courier.vehicleType,
-        verificationStatus:
-          courier.verificationStatus,
+        verificationStatus: courier.verificationStatus,
         status: courier.status,
         createdAt: courier.createdAt,
       },
     });
   } catch (error) {
-    // MongoDB duplicate-key race condition protection.
+    // Protect against duplicate-key race conditions.
     if (error?.code === 11000) {
       return res.status(409).json({
         success: false,
-        message:
-          "A courier application already exists for this account",
+        message: "A courier application already exists for this account.",
       });
     }
 
-    console.error(
-      "Courier application error:",
-      error?.message
-    );
+    console.error("Courier application error:", error?.message);
 
     return res.status(500).json({
       success: false,
-      message: "Unable to submit courier application",
+      message: "Unable to submit courier application.",
     });
   }
 };
 
-/**
- * GET /api/couriers/my-application
- *
- * Logged-in user retrieves their own courier application.
- *
- * Never returns:
- * - Aadhaar document details
- * - Driving license details
- * - Internal admin notes
- * - Sensitive verification document data
- */
-export const getMyCourierApplication = async (
-  req,
-  res
-) => {
+/* =========================================
+   GET MY COURIER APPLICATION
+   GET /api/couriers/my-application
+========================================= */
+
+export const getMyCourierApplication = async (req, res) => {
   try {
+    // 1. AUTHENTICATION
+
     const userId = req.user?._id;
 
     if (!userId) {
       return res.status(401).json({
         success: false,
-        message: "Authentication required",
+        message: "Authentication required.",
       });
     }
+
+    // 2. FETCH ONLY THE AUTHENTICATED USER'S APPLICATION
 
     const courier = await Courier.findOne({
       userId,
@@ -382,23 +335,22 @@ export const getMyCourierApplication = async (
     if (!courier) {
       return res.status(404).json({
         success: false,
-        message: "Courier application not found",
+        message: "Courier application not found.",
       });
     }
+
+    // 3. RETURN SAFE APPLICATION DATA
 
     return res.status(200).json({
       success: true,
       courier: safeCourierApplication(courier),
     });
   } catch (error) {
-    console.error(
-      "Get courier application error:",
-      error?.message
-    );
+    console.error("Get courier application error:", error?.message);
 
     return res.status(500).json({
       success: false,
-      message: "Unable to fetch courier application",
+      message: "Unable to fetch courier application.",
     });
   }
 };

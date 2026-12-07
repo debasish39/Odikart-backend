@@ -9,6 +9,7 @@ import {
   trackOrder,
   cancelOrder,
   assignCourier,
+  assignCourierCompany,
   updateTracking,
   changeCourier,
   getCourierDetails,
@@ -90,7 +91,13 @@ router.put(
   authorizeRoles("admin"),
   assignCourier
 );
-
+/* Assign Logistics Company */
+router.put(
+  "/:orderId/assign-courier-company",
+  authMiddleware,
+  authorizeRoles("admin"),
+  assignCourierCompany
+);
 /* Update Tracking */
 router.put(
   "/order/tracking/:orderId",
