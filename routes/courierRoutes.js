@@ -77,7 +77,13 @@ const router = express.Router();
 ========================================================= */
 
 // Apply as courier.
-router.post("/apply", authMiddleware, requireCourierRole, applyAsCourier);
+router.post(
+  "/apply",
+  authMiddleware,
+  requireCourierRole,
+  courierProfileUpload,
+  applyAsCourier,
+);
 
 // Get own application.
 router.get(
