@@ -26,7 +26,9 @@ import {
 /* =========================================
    COURIER ONBOARDING
 ========================================= */
-
+import {
+  getNearbyCouriersForOrder,
+} from "../controllers/courierRecommendationController.js";
 import {
   applyAsCourier,
   getMyCourierApplication,
@@ -179,7 +181,16 @@ router.put("/location/stop", verifiedCourierAuth, stopLocationSharing);
 
 // Admin reads courier location.
 router.get("/:courierId/location", protectAdmin, getCourierLocation);
+/* =========================================================
+   7. NEARBY COURIER RECOMMENDATIONS
+   ADMIN ONLY
+========================================================= */
 
+router.get(
+  "/recommendations/order/:orderId",
+  protectAdmin,
+  getNearbyCouriersForOrder
+);
 /* =========================================================
    7. ADMIN COURIER CONTROL
 ========================================================= */

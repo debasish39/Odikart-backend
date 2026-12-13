@@ -1,5 +1,11 @@
+
 import jwt from "jsonwebtoken";
 import User from "../models/User.js";
+import Courier from "../models/Courier.js";
+
+/* =====================================================
+   AUTHENTICATION
+===================================================== */
 
 export const authMiddleware = async (req, res, next) => {
   try {
@@ -31,7 +37,7 @@ export const authMiddleware = async (req, res, next) => {
     }
 
     const user = await User.findById(decoded.id).select(
-      "-password -otp -resetPasswordOTP",
+      "-password -otp -resetPasswordOTP"
     );
 
     if (!user || user.isBlocked || user.isDeleted) {
@@ -44,12 +50,11 @@ export const authMiddleware = async (req, res, next) => {
     // Authenticated database account.
     req.user = user;
 
-    // Verified JWT claims, including the application scope.
+    // Verified JWT claims.
     req.auth = decoded;
 
     return next();
   } catch (error) {
-    // Never log tokens, secrets, or full user objects.
     console.error("Authentication error:", error.name);
 
     return res.status(401).json({
@@ -58,6 +63,10 @@ export const authMiddleware = async (req, res, next) => {
     });
   }
 };
+
+/* =====================================================
+   ADMIN AUTHORIZATION
+===================================================== */
 
 export const protectAdmin = (req, res, next) => {
   return authMiddleware(req, res, () => {
@@ -71,6 +80,10 @@ export const protectAdmin = (req, res, next) => {
     return next();
   });
 };
+
+/* =====================================================
+   ROLE-BASED AUTHORIZATION
+===================================================== */
 
 export const authorizeRoles = (...roles) => {
   return (req, res, next) => {
@@ -90,6 +103,54 @@ export const authorizeRoles = (...roles) => {
 
     return next();
   };
+};
+
+/* =====================================================
+   COURIER AUTHORIZATION
+   Supports approved seller + courier accounts.
+===================================================== */
+
+export const authorizeCourier = async (req, res, next) => {
+  try {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const courier = await Courier.findOne({
+      userId: req.user._id,
+      verificationStatus: "verified",
+      isActive: true,
+    });
+
+    if (!courier) {
+      return res.status(403).json({
+        success: false,
+        message: "Courier access denied. Approval required.",
+      });
+    }
+
+    if (courier.status === "suspended") {
+      return res.status(403).json({
+        success: false,
+        message: "Your courier account is suspended",
+      });
+    }
+
+    // Attach verified courier profile.
+    req.courier = courier;
+
+    return next();
+  } catch (error) {
+    console.error("Courier authorization error:", error.name);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to verify courier access",
+    });
+  }
 };
 
 export default authMiddleware;

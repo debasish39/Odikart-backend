@@ -1,3 +1,4 @@
+
 import mongoose from "mongoose";
 
 const walletTransactionSchema = new mongoose.Schema(
@@ -12,6 +13,15 @@ const walletTransactionSchema = new mongoose.Schema(
     walletId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Wallet",
+      required: true,
+      index: true,
+    },
+
+    // Which wallet balance this transaction affects
+    balanceBucket: {
+      type: String,
+      enum: ["AVAILABLE", "PENDING"],
+      default: "AVAILABLE",
       required: true,
       index: true,
     },
@@ -54,16 +64,25 @@ const walletTransactionSchema = new mongoose.Schema(
       min: 0,
     },
 
+    // Balance of the selected bucket before this transaction
     balanceBefore: {
       type: Number,
       required: true,
       min: 0,
     },
 
+    // Balance of the selected bucket after this transaction
     balanceAfter: {
       type: Number,
       required: true,
       min: 0,
+    },
+
+    currency: {
+      type: String,
+      default: "INR",
+      uppercase: true,
+      trim: true,
     },
 
     orderId: {
@@ -82,23 +101,25 @@ const walletTransactionSchema = new mongoose.Schema(
 
     provider: {
       type: String,
-      enum: ["INTERNAL", "RAZORPAY", "CASHFREE", "STRIPE", "OTHER"],
+      enum: [
+        "INTERNAL",
+        "RAZORPAY",
+        "CASHFREE",
+        "STRIPE",
+        "OTHER",
+      ],
       default: "INTERNAL",
     },
 
     referenceId: {
       type: String,
       default: "",
-      index: true,
       trim: true,
     },
 
     idempotencyKey: {
       type: String,
       default: undefined,
-      unique: true,
-      sparse: true,
-      index: true,
       trim: true,
     },
 
@@ -145,9 +166,12 @@ const walletTransactionSchema = new mongoose.Schema(
       default: null,
     },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+  }
 );
 
+// Prevent duplicate seller sale credits for the same order
 walletTransactionSchema.index(
   { sellerId: 1, orderId: 1, type: 1 },
   {
@@ -159,7 +183,34 @@ walletTransactionSchema.index(
   }
 );
 
-walletTransactionSchema.index({ sellerId: 1, createdAt: -1 });
-walletTransactionSchema.index({ withdrawalId: 1, createdAt: -1 });
+// Prevent duplicate processing using an idempotency key
+walletTransactionSchema.index(
+  { idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      idempotencyKey: { $type: "string" },
+    },
+  }
+);
 
-export default mongoose.model("WalletTransaction", walletTransactionSchema);
+// Transaction history indexes
+walletTransactionSchema.index({
+  sellerId: 1,
+  createdAt: -1,
+});
+
+walletTransactionSchema.index({
+  walletId: 1,
+  createdAt: -1,
+});
+
+walletTransactionSchema.index({
+  withdrawalId: 1,
+  createdAt: -1,
+});
+
+export default mongoose.model(
+  "WalletTransaction",
+  walletTransactionSchema
+);

@@ -20,6 +20,7 @@ import Referral from "../models/Referral.js";
 import { processPendingReferralRewards } from "../utils/referralRewardService.js";
 import { createOrderNotification } from "../utils/notificationService.js";
 import { notifyAdminsSafely } from "../utils/adminNotificationService.js";
+import { calculateOrderFinancials } from "../utils/financialCalculationService.js";
 /* =========================================================
    CUSTOM ORDER VALIDATION ERROR
 ========================================================= */
@@ -230,6 +231,73 @@ export const saveOrder = async (req, res) => {
         code: "INVALID_PINCODE",
         message: "Please enter a valid 6-digit PIN code",
       });
+    }
+
+    /*
+     * Customer map location is optional for backward compatibility
+     * with older clients, but when supplied both coordinates must
+     * be valid. Store numeric latitude/longitude, not raw strings.
+     */
+    const locationInput = req.body.deliveryAddress.location || {};
+
+    if (
+      typeof locationInput !== "object" ||
+      Array.isArray(locationInput)
+    ) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_DELIVERY_LOCATION",
+        message: "Delivery location must be a valid object",
+      });
+    }
+
+    const hasLatitude =
+      locationInput.latitude !== undefined &&
+      locationInput.latitude !== null &&
+      String(locationInput.latitude).trim() !== "";
+
+    const hasLongitude =
+      locationInput.longitude !== undefined &&
+      locationInput.longitude !== null &&
+      String(locationInput.longitude).trim() !== "";
+
+    if (hasLatitude !== hasLongitude) {
+      return res.status(400).json({
+        success: false,
+        code: "INCOMPLETE_DELIVERY_COORDINATES",
+        message: "Both latitude and longitude are required",
+      });
+    }
+
+    const deliveryLocation = {
+      formattedAddress: String(locationInput.formattedAddress || "").trim(),
+      googlePlaceId: String(locationInput.googlePlaceId || "").trim(),
+      plusCode: String(locationInput.plusCode || "").trim(),
+      mapUrl: String(locationInput.mapUrl || "").trim(),
+    };
+
+    if (hasLatitude && hasLongitude) {
+      const latitude = Number(locationInput.latitude);
+      const longitude = Number(locationInput.longitude);
+
+      if (
+        !Number.isFinite(latitude) ||
+        !Number.isFinite(longitude) ||
+        latitude < -90 ||
+        latitude > 90 ||
+        longitude < -180 ||
+        longitude > 180 ||
+        (latitude === 0 && longitude === 0)
+      ) {
+        return res.status(400).json({
+          success: false,
+          code: "INVALID_DELIVERY_COORDINATES",
+          message: "Please select a valid delivery location on the map",
+        });
+      }
+
+      deliveryLocation.latitude = latitude;
+      deliveryLocation.longitude = longitude;
     }
 
     /* =====================================================
@@ -666,6 +734,26 @@ const finalItemSubtotal = itemSubtotal;
     );
 
     /* =====================================================
+       MARKETPLACE FINANCIAL SNAPSHOT
+       Calculate seller earnings and platform commission
+       from server-validated order items and coupon discount.
+    ===================================================== */
+
+    const marketplaceFinancials = await calculateOrderFinancials({
+      items: formattedItems,
+      couponDiscount,
+    });
+
+    // The financial service must use the same product subtotal
+    // that checkout calculated. Stop order creation if values differ.
+    if (Math.abs(marketplaceFinancials.subtotal - subtotal) > 0.01) {
+      throw new OrderValidationError(
+        "Marketplace subtotal does not match checkout subtotal",
+        "FINANCIAL_CALCULATION_MISMATCH"
+      );
+    }
+
+    /* =====================================================
        20. ORDER NUMBER
     ===================================================== */
 
@@ -748,7 +836,7 @@ const finalItemSubtotal = itemSubtotal;
           country: address.country || "India",
         },
 
-        location: req.body.deliveryAddress.location || {},
+        location: deliveryLocation,
 
         preference: req.body.deliveryAddress.preference || {},
       },
@@ -767,6 +855,16 @@ const finalItemSubtotal = itemSubtotal;
         couponType,
 
         total: finalAmount,
+      },
+
+      marketplace: {
+        commissionAmount: marketplaceFinancials.commissionAmount,
+
+        sellerAmount: marketplaceFinancials.sellerAmount,
+
+        platformProfit: marketplaceFinancials.platformProfit,
+
+        sellerBreakdown: marketplaceFinancials.sellerBreakdown,
       },
 
       payment: {
@@ -4891,6 +4989,211 @@ export const getSellerOrders = async (req, res) => {
       success: false,
 
       message: error.message,
+    });
+  }
+};
+
+/* =========================================================
+   GET MY ASSIGNED DELIVERIES
+   GET /api/order/courier/my-deliveries
+========================================================= */
+
+export const getMyCourierDeliveries = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+    }
+
+    const courier = await Courier.findOne({ userId });
+
+    if (!courier) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier profile not found.",
+      });
+    }
+
+    if (
+      courier.verificationStatus !== "verified" ||
+      courier.isActive !== true ||
+      courier.status === "suspended"
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Your courier account is not eligible for deliveries.",
+      });
+    }
+
+    const orders = await Order.find({
+      "shipping.courier": courier._id,
+      status: {
+        $in: [
+          "Ready for Pickup",
+          "Shipped",
+          "In Transit",
+          "Out for Delivery",
+          "Delivered",
+        ],
+      },
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    return res.status(200).json({
+      success: true,
+      count: orders.length,
+      orders,
+    });
+  } catch (error) {
+    console.error("Get courier deliveries error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch your deliveries.",
+    });
+  }
+};
+
+
+/* =========================================================
+   UPDATE MY DELIVERY STATUS
+   PUT /api/order/courier/my-deliveries/:orderId/status
+========================================================= */
+
+export const updateMyCourierDeliveryStatus = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const { orderId } = req.params;
+    const { status, remark = "" } = req.body || {};
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid order ID.",
+      });
+    }
+
+    const courier = await Courier.findOne({ userId });
+
+    if (!courier) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier profile not found.",
+      });
+    }
+
+    if (
+      courier.verificationStatus !== "verified" ||
+      courier.isActive !== true ||
+      courier.status === "suspended"
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Your courier account is not eligible.",
+      });
+    }
+
+    const allowedTransitions = {
+      "Ready for Pickup": "Shipped",
+      Shipped: "In Transit",
+      "In Transit": "Out for Delivery",
+      "Out for Delivery": "Delivered",
+    };
+
+    if (!Object.values(allowedTransitions).includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid delivery status.",
+      });
+    }
+
+    // The courier can only update orders assigned to their own profile.
+    const order = await Order.findOne({
+      _id: orderId,
+      "shipping.courier": courier._id,
+    });
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: "Assigned delivery not found.",
+      });
+    }
+
+    const expectedNextStatus = allowedTransitions[order.status];
+
+    if (!expectedNextStatus || expectedNextStatus !== status) {
+      return res.status(409).json({
+        success: false,
+        message: `Cannot change status from ${order.status} to ${status}.`,
+        currentStatus: order.status,
+        expectedStatus: expectedNextStatus || null,
+      });
+    }
+
+    const now = new Date();
+
+    order.status = status;
+
+    if (status === "Shipped") {
+      order.shipping.shippedAt = now;
+      order.timeline.shippedAt = now;
+    }
+
+    if (status === "Out for Delivery") {
+      order.timeline.outForDeliveryAt = now;
+    }
+
+    if (status === "Delivered") {
+      order.shipping.deliveredAt = now;
+      order.deliveredAt = now;
+      order.timeline.deliveredAt = now;
+    }
+
+    appendStatusHistory(
+      order,
+      status,
+      userId,
+      String(remark).trim()
+    );
+
+    await order.save();
+
+    // Keep the existing seller-wallet completion behaviour.
+    if (status === "Delivered") {
+      try {
+        await creditSellerWallet(order._id);
+      } catch (walletError) {
+        console.error(
+          "Seller wallet credit failed:",
+          walletError
+        );
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Delivery status updated to ${status}.`,
+      order,
+    });
+  } catch (error) {
+    console.error("Courier delivery status error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to update delivery status.",
     });
   }
 };

@@ -842,6 +842,31 @@ const getApprovedSeller = async (req, res) => {
   return seller;
 };
 
+
+const normalizeVariantAttributes = (attributes) => {
+  if (Array.isArray(attributes)) {
+    return Object.fromEntries(
+      attributes
+        .filter((item) => item?.key)
+        .map((item) => [
+          String(item.key).trim(),
+          String(item.value ?? ""),
+        ])
+    );
+  }
+
+  if (attributes && typeof attributes === "object") {
+    return Object.fromEntries(
+      Object.entries(attributes).map(([key, value]) => [
+        String(key).trim(),
+        String(value ?? ""),
+      ])
+    );
+  }
+
+  return {};
+};
+
 const validateVariants = (variants) => {
   if (!Array.isArray(variants) || variants.length === 0) {
     return {
@@ -880,9 +905,32 @@ const validateVariants = (variants) => {
     seenSkus.add(sku);
 
     const price = Number(variant?.price);
-    const originalPrice = Number(variant?.originalPrice || 0);
+
+    // Prefer an explicitly supplied original price. If it is empty/zero,
+    // use compareAtPrice, then fall back to the current selling price.
+    const suppliedOriginalPrice = Number(variant?.originalPrice || 0);
+    const compareAtPrice = Number(variant?.compareAtPrice || 0);
+
+    const originalPrice =
+      suppliedOriginalPrice > 0
+        ? suppliedOriginalPrice
+        : compareAtPrice > 0
+          ? compareAtPrice
+          : price;
+
     const stock = Number(variant?.stock);
-    const weight = Number(variant?.weight || 0);
+
+    // Support both frontend object format and legacy numeric format.
+    const rawWeight =
+      typeof variant?.weight === "object" &&
+      variant?.weight !== null
+        ? variant.weight.value
+        : variant?.weight;
+
+    const weight =
+      rawWeight === "" || rawWeight === null || rawWeight === undefined
+        ? 0
+        : Number(rawWeight);
 
     if (!Number.isFinite(price) || price < 0) {
       return {
@@ -923,6 +971,7 @@ const validateVariants = (variants) => {
       originalPrice,
       stock,
       weight,
+      attributes: normalizeVariantAttributes(variant?.attributes),
       isActive: variant?.isActive !== false,
     });
   }
@@ -2526,6 +2575,23 @@ export const createProduct = async (req, res) => {
           rawOffer,
           {}
         );
+
+      // Accept both the frontend field names and Product schema field names.
+      offer = {
+        enabled: offer?.enabled === true,
+        discountType:
+          offer?.discountType || offer?.type || "percentage",
+        value: Number(offer?.value || 0),
+        label: offer?.label || "",
+        startDate: offer?.startDate || offer?.startAt || null,
+        endDate: offer?.endDate || offer?.endAt || null,
+        maxQuantity:
+          offer?.maxQuantity === "" ||
+          offer?.maxQuantity === null ||
+          offer?.maxQuantity === undefined
+            ? null
+            : Number(offer.maxQuantity),
+      };
 
 
       console.log(
@@ -4834,15 +4900,24 @@ export const submitProduct = async (
 /* =====================================
    ADD PRODUCT REVIEW
 ===================================== */
-export const addReview =async(req, res) => {
 
+/* =====================================
+   ADD PRODUCT REVIEW
+===================================== */
+export const addReview = async (req, res) => {
   try {
-
     /* =====================================
        USER
     ===================================== */
 
     const user = req.user;
+
+    if (!user?._id) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
 
     /* =====================================
        PRODUCT ID
@@ -4850,18 +4925,14 @@ export const addReview =async(req, res) => {
 
     const productId = req.params.id;
 
-
     /* =====================================
        BODY
     ===================================== */
 
-    const {
-      rating,
-      comment,
-    } = req.body;
+    const { rating, comment } = req.body;
 
     /* =====================================
-       FIND PRODUCT
+       VALIDATE PRODUCT ID
     ===================================== */
 
     if (!isValidObjectId(productId)) {
@@ -4871,103 +4942,176 @@ export const addReview =async(req, res) => {
       });
     }
 
-    const product =
-      await Product.findOne({
-        _id: productId,
-        isDeleted: false,
-        isActive: true,
-        status: "approved",
-      });
-
     /* =====================================
-       PRODUCT NOT FOUND
+       FIND PRODUCT
     ===================================== */
 
+    const product = await Product.findOne({
+      _id: productId,
+      isDeleted: false,
+      isActive: true,
+      status: "approved",
+    });
+
     if (!product) {
-
       return res.status(404).json({
-
         success: false,
-
-        message:
-          "Product not found",
-
+        message: "Product not found",
       });
-
     }
 
     /* =====================================
-       CHECK PURCHASE
+       FIND CUSTOMER ORDERS
     ===================================== */
 
-    const hasPurchased =
-      await Order.findOne({
-
-        userId:
-          user._id.toString(),
-
-       status: "Delivered",
-        items: {
-
-          $elemMatch: {
-
-         productId: new mongoose.Types.ObjectId( productId ),
-          },
-
+    const customerOrders = await Order.find({
+      userId: user._id.toString(),
+      items: {
+        $elemMatch: {
+          productId: new mongoose.Types.ObjectId(productId),
         },
+      },
+    }).sort({
+      deliveredAt: -1,
+      createdAt: -1,
+    });
 
+    if (!customerOrders.length) {
+      return res.status(403).json({
+        success: false,
+        message: "You must purchase this product first",
       });
+    }
 
     /* =====================================
-       USER NOT PURCHASED
+       CHECK RETURN REQUEST
+       
+       Once a customer requests a return,
+       the review feature stays permanently
+       disabled for this product purchase.
     ===================================== */
 
-    if (!hasPurchased) {
+    const hasRequestedReturn = customerOrders.some((order) => {
+      const returnRequested =
+        order.returnDetails?.requested === true;
 
+      const returnStatuses = [
+        "Return Requested",
+        "Return Approved",
+        "Return Pickup Scheduled",
+        "Return Picked Up",
+        "Received by Admin",
+        "Inspection",
+        "Return Rejected",
+        "Returned",
+        "Refund Processing",
+        "Refund Completed",
+      ];
+
+      return (
+        returnRequested ||
+        returnStatuses.includes(order.status)
+      );
+    });
+
+    if (hasRequestedReturn) {
       return res.status(403).json({
-
         success: false,
-
         message:
-          "You must purchase this product first",
-
+          "Reviews are unavailable because a return has been requested for this product.",
+        reviewEligible: false,
+        reason: "RETURN_REQUESTED",
       });
+    }
 
+    /* =====================================
+       FIND DELIVERED ORDER
+    ===================================== */
+
+    const deliveredOrders = customerOrders.filter(
+      (order) => order.status === "Delivered"
+    );
+
+    if (!deliveredOrders.length) {
+      return res.status(403).json({
+        success: false,
+        message: "You can review this product only after delivery.",
+        reviewEligible: false,
+        reason: "NOT_DELIVERED",
+      });
+    }
+
+    /* =====================================
+       CHECK RETURN PERIOD
+
+       Product shipping.returnDays is used.
+       Default: 7 days if not configured.
+    ===================================== */
+
+    const now = new Date();
+
+    const eligibleOrder = deliveredOrders.find((order) => {
+      const deliveredAt =
+        order.deliveredAt ||
+        order.shipping?.deliveredAt ||
+        order.timeline?.deliveredAt;
+
+      if (!deliveredAt) {
+        return false;
+      }
+
+      const deliveryDate = new Date(deliveredAt);
+
+      if (Number.isNaN(deliveryDate.getTime())) {
+        return false;
+      }
+
+      const configuredReturnDays = Number(
+        product.shipping?.returnDays ?? 7
+      );
+
+      const returnDays =
+        Number.isFinite(configuredReturnDays) &&
+        configuredReturnDays >= 0
+          ? configuredReturnDays
+          : 7;
+
+      const returnPeriodEndsAt = new Date(
+        deliveryDate.getTime() +
+          returnDays * 24 * 60 * 60 * 1000
+      );
+
+      return now >= returnPeriodEndsAt;
+    });
+
+    if (!eligibleOrder) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "You can review this product after the return period has been completed.",
+        reviewEligible: false,
+        reason: "RETURN_PERIOD_ACTIVE",
+      });
     }
 
     /* =====================================
        CHECK ALREADY REVIEWED
     ===================================== */
 
-    const alreadyReviewed =
-      product.reviews.find(
-
-        (review) =>
-
-          review.user.toString() ===
-          user._id.toString()
-
-      );
-
-    /* =====================================
-       ALREADY REVIEWED
-    ===================================== */
+    const alreadyReviewed = product.reviews.find(
+      (review) =>
+        review.user.toString() === user._id.toString()
+    );
 
     if (alreadyReviewed) {
-
       return res.status(400).json({
-
         success: false,
-
-        message:
-          "Already reviewed",
-
+        message: "Already reviewed",
       });
-
     }
 
     /* =====================================
-       VALIDATION
+       VALIDATE RATING
     ===================================== */
 
     const numericRating = Number(rating);
@@ -4977,80 +5121,69 @@ export const addReview =async(req, res) => {
       numericRating < 1 ||
       numericRating > 5
     ) {
-
       return res.status(400).json({
-
         success: false,
-
-        message:
-          "Rating must be between 1 and 5",
-
+        message: "Rating must be between 1 and 5",
       });
-
-    }
-
-    if (
-
-      !comment ||
-
-      comment.trim().length < 3
-
-    ) {
-
-      return res.status(400).json({
-
-        success: false,
-
-        message:
-          "Comment too short",
-
-      });
-
     }
 
     /* =====================================
-       REVIEW OBJECT
+       VALIDATE COMMENT
     ===================================== */
 
-/* =====================================
-   REVIEW IMAGES
-===================================== */
+    if (
+      !comment ||
+      typeof comment !== "string" ||
+      comment.trim().length < 3
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Comment too short",
+      });
+    }
 
-const reviewImages =
+    /* =====================================
+       REVIEW IMAGES
+    ===================================== */
 
-  req.files?.images?.map(
+    const reviewImages =
+      req.files?.images?.map((file) => file.path) || [];
 
-    (file) => file.path
+    /* =====================================
+       REVIEW VIDEOS
+    ===================================== */
 
-  ) || [];
+    const reviewVideos =
+      req.files?.videos?.map((file) => file.path) || [];
 
-/* =====================================
-   REVIEW VIDEOS
-===================================== */
+    /* =====================================
+       REVIEWER PHONE
+    ===================================== */
 
-const reviewVideos =
-
-  req.files?.videos?.map(
-
-    (file) => file.path
-
-  ) || [];
-
-    // The User model defines the customer's phone field as `phone`.
-    // Keep the phone number sourced from the authenticated account, never the request body.
     const reviewerPhone = cleanString(user?.phone, 30);
 
     if (!reviewerPhone) {
       return res.status(400).json({
         success: false,
-        message: "Please add a phone number to your profile before reviewing.",
+        message:
+          "Please add a phone number to your profile before reviewing.",
       });
     }
 
+    /* =====================================
+       REVIEWER NAME
+    ===================================== */
+
     const reviewerName =
-      [user?.firstName, user?.lastName].filter(Boolean).join(" ") ||
+      [user?.firstName, user?.lastName]
+        .filter(Boolean)
+        .join(" ") ||
       user?.username ||
       "Verified Customer";
+
+    /* =====================================
+       CREATE REVIEW
+    ===================================== */
 
     const review = {
       user: user._id,
@@ -5068,39 +5201,25 @@ const reviewVideos =
        PUSH REVIEW
     ===================================== */
 
-    product.reviews.push(
-      review
-    );
+    product.reviews.push(review);
 
     /* =====================================
        TOTAL REVIEWS
     ===================================== */
 
-    product.numReviews =
-      product.reviews.length;
+    product.numReviews = product.reviews.length;
 
     /* =====================================
-       CALCULATE RATING
+       CALCULATE AVERAGE RATING
     ===================================== */
 
     product.rating = Number(
-
       (
-
         product.reviews.reduce(
-
-          (acc, item) =>
-
-            acc + item.rating,
-
+          (acc, item) => acc + item.rating,
           0
-
-        ) /
-
-        product.reviews.length
-
+        ) / product.reviews.length
       ).toFixed(1)
-
     );
 
     /* =====================================
@@ -5109,41 +5228,36 @@ const reviewVideos =
 
     await product.save();
 
- const safeReviews = product.reviews.map((review) => {
-  const item = review.toObject();
+    /* =====================================
+       SAFE REVIEW RESPONSE
+    ===================================== */
 
-  delete item.reviewerPhone;
-  delete item.reviewerEmail;
+    const safeReviews = product.reviews.map((review) => {
+      const item = review.toObject();
 
-  return item;
-});
+      delete item.reviewerPhone;
+      delete item.reviewerEmail;
 
-return res.status(201).json({
-  success: true,
-  message: "Review added successfully",
-  reviews: safeReviews,
-});
-
-  } catch (error) {
-
-    console.error(
-      "\n❌ ADD REVIEW ERROR:"
-    );
-
-    console.error(error);
-
-    res.status(500).json({
-
-      success: false,
-
-      message:
-        "An unexpected error occurred",
-
+      return item;
     });
 
-  }
+    return res.status(201).json({
+      success: true,
+      message: "Review added successfully",
+      reviews: safeReviews,
+    });
 
+  } catch (error) {
+    console.error("\n❌ ADD REVIEW ERROR:");
+    console.error(error);
+
+    return res.status(500).json({
+      success: false,
+      message: "An unexpected error occurred",
+    });
+  }
 };
+
 
 
 export const toggleReviewLike = async (req, res) => {

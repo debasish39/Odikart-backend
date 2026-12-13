@@ -1,4 +1,3 @@
-
 import mongoose from "mongoose";
 
 /* =========================================================
@@ -59,12 +58,7 @@ const courierDocumentSchema = new mongoose.Schema(
 
     verificationStatus: {
       type: String,
-      enum: [
-        "not_uploaded",
-        "pending",
-        "verified",
-        "rejected",
-      ],
+      enum: ["not_uploaded", "pending", "verified", "rejected"],
       default: "not_uploaded",
     },
 
@@ -137,15 +131,7 @@ const courierSchema = new mongoose.Schema(
 
     vehicleType: {
       type: String,
-      enum: [
-        "Bike",
-        "Scooter",
-        "Cycle",
-        "Auto",
-        "Car",
-        "Van",
-        "Other",
-      ],
+      enum: ["Bike", "Scooter", "Cycle", "Auto", "Car", "Van", "Other"],
       default: "Bike",
     },
 
@@ -195,12 +181,7 @@ const courierSchema = new mongoose.Schema(
 
     verificationStatus: {
       type: String,
-      enum: [
-        "pending",
-        "under_review",
-        "verified",
-        "rejected",
-      ],
+      enum: ["pending", "under_review", "verified", "rejected"],
       default: "pending",
       index: true,
     },
@@ -255,12 +236,7 @@ const courierSchema = new mongoose.Schema(
 
     status: {
       type: String,
-      enum: [
-        "available",
-        "busy",
-        "offline",
-        "suspended",
-      ],
+      enum: ["available", "busy", "offline", "suspended"],
       default: "offline",
       index: true,
     },
@@ -275,10 +251,14 @@ const courierSchema = new mongoose.Schema(
        DELIVERY WORKLOAD
     ===================================================== */
 
+    // The current delivery is an Order in this implementation.
+    // A separate Delivery model can be introduced later if the
+    // delivery workflow is split into its own collection.
     activeDelivery: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "Delivery",
+      ref: "Order",
       default: null,
+      index: true,
     },
 
     maxActiveDeliveries: {
@@ -364,7 +344,6 @@ const courierSchema = new mongoose.Schema(
       maxlength: 1000,
     },
   },
-
   {
     timestamps: true,
   },

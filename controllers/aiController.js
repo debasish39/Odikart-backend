@@ -1,18 +1,12 @@
 
-import { GoogleGenAI } from "@google/genai";
+import OpenAI from "openai";
+
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY,
+});
 
 export const chatWithAI = async (req, res) => {
   try {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    const model = process.env.GEMINI_MODEL || "gemini-3.8-flash";
-
-    if (!apiKey) {
-      return res.status(500).json({
-        success: false,
-        message: "Gemini API key is missing.",
-      });
-    }
-
     const { message } = req.body;
 
     if (
@@ -26,45 +20,40 @@ export const chatWithAI = async (req, res) => {
       });
     }
 
-    const ai = new GoogleGenAI({
-      apiKey,
-    });
+    const response = await openai.responses.create({
+      model: process.env.OPENAI_MODEL || "gpt-5.4-mini",
 
-    const interaction = await ai.interactions.create({
-      model,
-      input: message.trim(),
-      system_instruction: `
+      instructions: `
         You are OdiKart's friendly shopping assistant.
 
-        Help customers discover products available on OdiKart.
-
+        Help customers with shopping questions.
         Be friendly, concise and helpful.
 
-        Never invent product names, prices, discounts,
-        stock availability or delivery promises.
-
-        If verified product information is unavailable,
-        ask the customer to search the OdiKart catalogue.
+        Never invent product prices,
+        discounts or stock availability.
       `,
+
+      input: message.trim(),
+      max_output_tokens: 300,
     });
 
     return res.status(200).json({
       success: true,
-      reply:
-        interaction.output_text ||
-        "Sorry, I couldn't generate a response.",
-      interactionId: interaction.id,
+      reply: response.output_text,
     });
 
-  } catch (error) {
-    console.error(
-      "OdiKart AI error:",
-      error.message
-    );
+} catch (error) {
+  console.error("========== OdiKart AI ERROR ==========");
+  console.error("Status:", error.status);
+  console.error("Code:", error.code);
+  console.error("Type:", error.type);
+  console.error("Message:", error.message);
+  console.error("======================================");
 
-    return res.status(500).json({
-      success: false,
-      message: "AI assistant is temporarily unavailable.",
-    });
-  }
+  return res.status(500).json({
+    success: false,
+    message: "AI assistant is temporarily unavailable.",
+    error: error.message,
+  });
+}
 };

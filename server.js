@@ -6,6 +6,8 @@ import "dotenv/config";
 import connectDB from "./config/db.js";
 import aiRoutes from "./routes/aiRoutes.js";
 import bannerRoutes from "./routes/bannerRoutes.js";
+import courierAssignmentSettingsRoutes from "./routes/courierAssignmentSettingsRoutes.js";
+
 /* =====================================
    ROUTES
 ===================================== */
@@ -101,7 +103,7 @@ app.use(
 
 /* =====================================================
    RAZORPAY WEBHOOK
-     
+
    IMPORTANT:
    This MUST be registered BEFORE express.json()
 
@@ -243,6 +245,15 @@ app.use(
 app.use(
   "/api/couriers",
   courierRoutes
+);
+
+/* =====================================================
+   COURIER ASSIGNMENT SETTINGS
+===================================================== */
+
+app.use(
+  "/api/courier-assignment-settings",
+  courierAssignmentSettingsRoutes
 );
 
 

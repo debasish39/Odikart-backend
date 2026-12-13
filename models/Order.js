@@ -316,22 +316,74 @@ const orderSchema = new mongoose.Schema(
        MARKETPLACE REVENUE
     ===================================== */
 
-    marketplace: {
+  
+marketplace: {
+  commissionAmount: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+
+  sellerAmount: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+
+  platformProfit: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+
+  // Immutable per-seller financial snapshots created at checkout.
+  sellerBreakdown: [
+    {
+      sellerId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User",
+        required: true,
+      },
+
+      grossProductAmount: {
+        type: Number,
+        default: 0,
+        min: 0,
+      },
+
+      couponDiscount: {
+        type: Number,
+        default: 0,
+        min: 0,
+      },
+
+      commissionableAmount: {
+        type: Number,
+        default: 0,
+        min: 0,
+      },
+
+      commissionRate: {
+        type: Number,
+        default: 0,
+        min: 0,
+        max: 100,
+      },
+
       commissionAmount: {
         type: Number,
         default: 0,
+        min: 0,
       },
 
-      sellerAmount: {
+      sellerEarnings: {
         type: Number,
         default: 0,
-      },
-
-      platformProfit: {
-        type: Number,
-        default: 0,
+        min: 0,
       },
     },
+  ],
+},
 
     /* =====================================
        PAYMENT
@@ -798,6 +850,40 @@ const orderSchema = new mongoose.Schema(
       estimatedDelivery: {
         type: Date,
         default: null,
+      },
+
+      // Per-order assignment overrides. Null values inherit global settings.
+      assignmentSettingsOverride: {
+        assignmentMode: {
+          type: String,
+          enum: ["manual", "automatic", "automatic_fallback"],
+          default: null,
+        },
+
+        searchRadiusMeters: {
+          type: Number,
+          min: 100,
+          max: 50000,
+          default: null,
+        },
+
+        maxLocationAgeSeconds: {
+          type: Number,
+          min: 30,
+          max: 1800,
+          default: null,
+        },
+
+        updatedBy: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "User",
+          default: null,
+        },
+
+        updatedAt: {
+          type: Date,
+          default: null,
+        },
       },
 
       // Shipment lifecycle timestamps.

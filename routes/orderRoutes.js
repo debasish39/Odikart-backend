@@ -1,3 +1,4 @@
+
 import express from "express";
 
 import {
@@ -23,7 +24,21 @@ import {
   receiveReturnedProduct,
   inspectReturnedProduct,
   completeRefund,
+  getMyCourierDeliveries,
+  updateMyCourierDeliveryStatus,
 } from "../controllers/orderController.js";
+
+import {
+  getNearbyCouriersForOrder,
+  autoAssignCourierToOrder,
+} from "../controllers/courierRecommendationController.js";
+import {
+  authorizeCourier,
+} from "../middleware/authMiddleware.js";
+import {
+  getOrderCourierAssignmentSettings,
+  updateOrderCourierAssignmentSettings,
+} from "../controllers/orderCourierAssignmentSettingsController.js";
 
 import authMiddleware from "../middleware/authMiddleware.js";
 import authorizeRoles from "../middleware/roleMiddleware.js";
@@ -35,8 +50,28 @@ const router = express.Router();
 ===================================================== */
 
 router.post("/save-order", authMiddleware, saveOrder);
-
 router.get("/my-orders", authMiddleware, getUserOrders);
+
+/* =====================================================
+   COURIER DELIVERY ROUTES
+===================================================== */
+
+router.get(
+  "/courier/my-deliveries",
+  authMiddleware,
+  authorizeCourier,
+  getMyCourierDeliveries
+);
+
+router.put(
+  "/courier/my-deliveries/:orderId/status",
+  authMiddleware,
+  authorizeCourier,
+  updateMyCourierDeliveryStatus
+);
+/* =====================================================
+   CUSTOMER ORDER DETAILS / TRACKING
+===================================================== */
 
 router.get(
   "/order/:id",
@@ -56,7 +91,6 @@ router.put("/order/cancel/:id", authMiddleware, cancelOrder);
 
 /* =====================================================
    RETURN REQUEST
-   USER + SELLER
 ===================================================== */
 
 router.put(
@@ -84,13 +118,50 @@ router.put(
   updateOrderStatus
 );
 
-/* Assign Courier */
+/* =====================================================
+   PER-ORDER COURIER ASSIGNMENT SETTINGS
+===================================================== */
+
+router.get(
+  "/order/:orderId/courier-assignment-settings",
+  authMiddleware,
+  authorizeRoles("admin"),
+  getOrderCourierAssignmentSettings
+);
+
+router.put(
+  "/order/:orderId/courier-assignment-settings",
+  authMiddleware,
+  authorizeRoles("admin"),
+  updateOrderCourierAssignmentSettings
+);
+
+/* =====================================================
+   COURIER RECOMMENDATION & ASSIGNMENT
+===================================================== */
+
+router.get(
+  "/order/:orderId/nearby-couriers",
+  authMiddleware,
+  authorizeRoles("admin"),
+  getNearbyCouriersForOrder
+);
+
+router.put(
+  "/order/auto-assign/:orderId",
+  authMiddleware,
+  authorizeRoles("admin"),
+  autoAssignCourierToOrder
+);
+
+/* Existing manual courier assignment — preserved */
 router.put(
   "/order/assign/:orderId",
   authMiddleware,
   authorizeRoles("admin"),
   assignCourier
 );
+
 /* Assign Logistics Company */
 router.put(
   "/:orderId/assign-courier-company",
@@ -98,6 +169,7 @@ router.put(
   authorizeRoles("admin"),
   assignCourierCompany
 );
+
 /* Update Tracking */
 router.put(
   "/order/tracking/:orderId",

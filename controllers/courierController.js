@@ -1367,7 +1367,8 @@ export const updateCourierLocation = async (req, res) => {
       latitude < -90 ||
       latitude > 90 ||
       longitude < -180 ||
-      longitude > 180
+      longitude > 180 ||
+      (latitude === 0 && longitude === 0)
     ) {
       return res.status(400).json({
         success: false,
@@ -1461,8 +1462,10 @@ export const startLocationSharing = async (req, res) => {
     message: "Go online before starting location sharing.",
   });
 }
+    // Do not refresh locationUpdatedAt here.
+    // It must represent the time of an actual GPS update,
+    // not the time the courier toggled location sharing.
     courier.isLocationSharing = true;
-    courier.locationUpdatedAt = new Date();
 
     await courier.save();
 
