@@ -5066,12 +5066,14 @@ export const getMyCourierDeliveries = async (req, res) => {
 ========================================================= */
 
 
+
 export const updateMyCourierDeliveryStatus = async (req, res) => {
   try {
     const userId = req.user?._id;
     const { orderId } = req.params;
     const { status, remark = "" } = req.body || {};
 
+    // 1. Authentication
     if (!userId) {
       return res.status(401).json({
         success: false,
@@ -5079,6 +5081,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
+    // 2. Validate order ID
     if (!mongoose.Types.ObjectId.isValid(orderId)) {
       return res.status(400).json({
         success: false,
@@ -5086,6 +5089,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
+    // 3. Find courier
     const courier = await Courier.findOne({ userId });
 
     if (!courier) {
@@ -5095,6 +5099,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
+    // 4. Courier eligibility
     if (
       courier.verificationStatus !== "verified" ||
       courier.isActive !== true ||
@@ -5106,6 +5111,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
+    // 5. Allowed delivery transitions
     const allowedTransitions = {
       "Ready for Pickup": "Shipped",
       Shipped: "In Transit",
@@ -5113,13 +5119,17 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       "Out for Delivery": "Delivered",
     };
 
-    if (!Object.values(allowedTransitions).includes(status)) {
+    if (
+      typeof status !== "string" ||
+      !Object.values(allowedTransitions).includes(status)
+    ) {
       return res.status(400).json({
         success: false,
         message: "Invalid delivery status.",
       });
     }
 
+    // 6. Find order assigned to this courier
     const order = await Order.findOne({
       _id: orderId,
       "shipping.courier": courier._id,
@@ -5132,85 +5142,128 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
-    const expectedNextStatus = allowedTransitions[order.status];
+    // 7. Validate next status
+    const currentStatus = order.status;
+    const expectedNextStatus = allowedTransitions[currentStatus];
 
     if (!expectedNextStatus || expectedNextStatus !== status) {
       return res.status(409).json({
         success: false,
-        message: `Cannot change status from ${order.status} to ${status}.`,
-        currentStatus: order.status,
+        message: `Cannot change status from ${currentStatus} to ${status}.`,
+        currentStatus,
         expectedStatus: expectedNextStatus || null,
       });
     }
 
     const now = new Date();
 
-    order.status = status;
+    // 8. Prepare timestamps
+    const updateFields = {
+      status,
+    };
 
     if (status === "Shipped") {
-      order.shipping.shippedAt = now;
-      order.timeline.shippedAt = now;
+      updateFields["shipping.shippedAt"] = now;
+      updateFields["timeline.shippedAt"] = now;
     }
 
     if (status === "Out for Delivery") {
-      order.timeline.outForDeliveryAt = now;
+      updateFields["timeline.outForDeliveryAt"] = now;
     }
 
     if (status === "Delivered") {
-      order.shipping.deliveredAt = now;
-      order.deliveredAt = now;
-      order.timeline.deliveredAt = now;
+      updateFields["shipping.deliveredAt"] = now;
+      updateFields.deliveredAt = now;
+      updateFields["timeline.deliveredAt"] = now;
     }
 
-    appendStatusHistory(
-      order,
-      status,
-      userId,
-      String(remark).trim()
+    // 9. Safely prepare remark
+    const safeRemark = String(remark ?? "").trim();
+
+    // 10. Atomic order update
+    // This prevents duplicate or concurrent status transitions.
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: orderId,
+        "shipping.courier": courier._id,
+        status: currentStatus,
+      },
+      {
+        $set: updateFields,
+        $push: {
+          statusHistory: {
+            status,
+            date: now,
+            updatedBy: userId,
+            remark: safeRemark,
+          },
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+      }
     );
 
-    await order.save();
-
-    // Automatically update courier availability after delivery.
-    if (status === "Delivered") {
-      const remainingActiveDelivery = await Order.exists({
-        "shipping.courier": courier._id,
-        status: {
-          $in: [
-            "Ready for Pickup",
-            "Shipped",
-            "In Transit",
-            "Out for Delivery",
-          ],
-        },
+    if (!updatedOrder) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This order was updated by another request. Refresh and try again.",
       });
+    }
 
-      if (!remainingActiveDelivery) {
-        await Courier.updateOne(
-          {
-            _id: courier._id,
-            isActive: true,
-            verificationStatus: "verified",
-            status: "busy",
+    // 11. Automatically update courier availability after delivery
+    if (status === "Delivered") {
+      try {
+        const remainingActiveDelivery = await Order.exists({
+          "shipping.courier": courier._id,
+          status: {
+            $in: [
+              "Ready for Pickup",
+              "Shipped",
+              "In Transit",
+              "Out for Delivery",
+            ],
           },
-          {
-            $set: {
-              status: "available",
-              activeDelivery: null,
+        });
+
+        if (!remainingActiveDelivery) {
+          await Courier.updateOne(
+            {
+              _id: courier._id,
+              isActive: true,
+              verificationStatus: "verified",
+              status: "busy",
             },
-          }
+            {
+              $set: {
+                status: "available",
+                activeDelivery: null,
+              },
+            }
+          );
+        }
+      } catch (availabilityError) {
+        // Delivery is already saved.
+        // Do not report the successful delivery as failed.
+        console.error(
+          "Courier availability update error:",
+          availabilityError
         );
       }
     }
 
-    // Seller wallet settlement will be handled separately
-    // after payment/COD collection verification is implemented.
+    // 12. Seller wallet settlement is intentionally separate.
+    // COD collection/payment verification must be implemented first.
 
+    // 13. Success response
     return res.status(200).json({
       success: true,
       message: `Delivery status updated to ${status}.`,
-      order,
+      order: updatedOrder,
     });
+
   } catch (error) {
     console.error("Courier delivery status error:", error);
 
