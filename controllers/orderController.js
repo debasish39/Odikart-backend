@@ -5065,6 +5065,7 @@ export const getMyCourierDeliveries = async (req, res) => {
    PUT /api/order/courier/my-deliveries/:orderId/status
 ========================================================= */
 
+
 export const updateMyCourierDeliveryStatus = async (req, res) => {
   try {
     const userId = req.user?._id;
@@ -5119,7 +5120,6 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
-    // The courier can only update orders assigned to their own profile.
     const order = await Order.findOne({
       _id: orderId,
       "shipping.courier": courier._id,
@@ -5171,17 +5171,40 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
 
     await order.save();
 
-    // Keep the existing seller-wallet completion behaviour.
+    // Automatically update courier availability after delivery.
     if (status === "Delivered") {
-      try {
-        await creditSellerWallet(order._id);
-      } catch (walletError) {
-        console.error(
-          "Seller wallet credit failed:",
-          walletError
+      const remainingActiveDelivery = await Order.exists({
+        "shipping.courier": courier._id,
+        status: {
+          $in: [
+            "Ready for Pickup",
+            "Shipped",
+            "In Transit",
+            "Out for Delivery",
+          ],
+        },
+      });
+
+      if (!remainingActiveDelivery) {
+        await Courier.updateOne(
+          {
+            _id: courier._id,
+            isActive: true,
+            verificationStatus: "verified",
+            status: "busy",
+          },
+          {
+            $set: {
+              status: "available",
+              activeDelivery: null,
+            },
+          }
         );
       }
     }
+
+    // Seller wallet settlement will be handled separately
+    // after payment/COD collection verification is implemented.
 
     return res.status(200).json({
       success: true,
