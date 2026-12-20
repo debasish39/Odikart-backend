@@ -126,6 +126,41 @@ const safeCourierApplication = (courier) => {
 
 export const applyAsCourier = async (req, res) => {
   let applicationCreated = false;
+  const startedAt = Date.now();
+  const requestId =
+    req.headers["x-request-id"] ||
+    req.id ||
+    `courier-apply-${startedAt}`;
+
+  // Never log passwords, tokens, phone numbers, full request bodies,
+  // or private Cloudinary URLs.
+  const log = (stage, details = {}) => {
+    console.log("[COURIER_APPLY]", {
+      requestId,
+      stage,
+      elapsedMs: Date.now() - startedAt,
+      ...details,
+    });
+  };
+
+  const reject = (statusCode, message, stage, extra = {}) => {
+    log(stage, { statusCode, message, ...extra });
+    return res.status(statusCode).json({
+      success: false,
+      message,
+      ...extra.response,
+    });
+  };
+
+  log("REQUEST_RECEIVED", {
+    method: req.method,
+    path: req.originalUrl,
+    contentType: req.headers["content-type"] || "unknown",
+    authenticated: Boolean(req.user?._id),
+    bodyKeys: Object.keys(req.body || {}),
+    uploadedFileFields: Object.keys(req.files || {}),
+    photoFileCount: req.files?.photo?.length || 0,
+  });
 
   try {
     /* =====================================
@@ -135,43 +170,46 @@ export const applyAsCourier = async (req, res) => {
     const userId = req.user?._id;
 
     if (!userId) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required.",
-      });
+      return reject(401, "Authentication required.", "AUTHENTICATION_FAILED");
     }
+
+    log("AUTHENTICATION_PASSED");
 
     /* =====================================
        2. FETCH USER ACCOUNT
     ===================================== */
+
+    log("USER_LOOKUP_STARTED");
 
     const user = await User.findById(userId).select(
       "_id phone isPhoneVerified role isBlocked isDeleted",
     );
 
     if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: "User account not found.",
-      });
+      return reject(404, "User account not found.", "USER_NOT_FOUND");
     }
+
+    log("USER_LOOKUP_SUCCESS", {
+      phoneVerified: user.isPhoneVerified === true,
+      role: user.role,
+      isBlocked: Boolean(user.isBlocked),
+      isDeleted: Boolean(user.isDeleted),
+    });
 
     /* =====================================
        3. ACCOUNT AVAILABILITY
     ===================================== */
 
     if (user.isBlocked || user.isDeleted) {
-      return res.status(403).json({
-        success: false,
-        message: "Your account is unavailable.",
-      });
+      return reject(403, "Your account is unavailable.", "ACCOUNT_UNAVAILABLE");
     }
 
     if (user.role === "admin") {
-      return res.status(403).json({
-        success: false,
-        message: "Admin accounts cannot apply as couriers.",
-      });
+      return reject(
+        403,
+        "Admin accounts cannot apply as couriers.",
+        "ADMIN_APPLICATION_BLOCKED",
+      );
     }
 
     /* =====================================
@@ -183,13 +221,19 @@ export const applyAsCourier = async (req, res) => {
       typeof user.phone !== "string" ||
       !user.phone.trim()
     ) {
-      return res.status(403).json({
-        success: false,
-        message: "Verified phone number required.",
-      });
+      return reject(
+        403,
+        "Verified phone number required.",
+        "PHONE_VERIFICATION_FAILED",
+        {
+          phoneVerified: user.isPhoneVerified === true,
+          phonePresent: Boolean(user.phone),
+        },
+      );
     }
 
     const verifiedPhone = user.phone.trim();
+    log("PHONE_VERIFICATION_PASSED");
 
     /* =====================================
        5. PROFILE PHOTO
@@ -202,11 +246,21 @@ export const applyAsCourier = async (req, res) => {
       photoFile?.path ||
       "";
 
+    log("PHOTO_UPLOAD_CHECK", {
+      photoPresent: Boolean(photoUrl),
+      fileCount: req.files?.photo?.length || 0,
+      fileSize: photoFile?.size || null,
+      mimeType: photoFile?.mimetype || null,
+      hasSecureUrl: Boolean(photoFile?.secure_url),
+      hasPath: Boolean(photoFile?.path),
+    });
+
     if (!photoUrl) {
-      return res.status(400).json({
-        success: false,
-        message: "Please capture and upload your profile selfie.",
-      });
+      return reject(
+        400,
+        "Please capture and upload your profile selfie.",
+        "PHOTO_MISSING",
+      );
     }
 
     /* =====================================
@@ -222,15 +276,26 @@ export const applyAsCourier = async (req, res) => {
       serviceAreas,
     } = body;
 
+    log("REQUEST_DATA_RECEIVED", {
+      namePresent: typeof name === "string" && Boolean(name.trim()),
+      vehicleType: vehicleType || "Bike",
+      vehicleNumberPresent: Boolean(vehicleNumber),
+      serviceAreasType: Array.isArray(serviceAreas)
+        ? "array"
+        : typeof serviceAreas,
+      serviceAreasCount: Array.isArray(serviceAreas)
+        ? serviceAreas.length
+        : typeof serviceAreas === "string"
+          ? "string"
+          : 0,
+    });
+
     /* =====================================
        7. VALIDATE NAME
     ===================================== */
 
     if (typeof name !== "string" || !name.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Name is required.",
-      });
+      return reject(400, "Name is required.", "NAME_VALIDATION_FAILED");
     }
 
     const normalizedName = name
@@ -238,11 +303,15 @@ export const applyAsCourier = async (req, res) => {
       .replace(/\s+/g, " ");
 
     if (normalizedName.length > MAX_NAME_LENGTH) {
-      return res.status(400).json({
-        success: false,
-        message: `Name cannot exceed ${MAX_NAME_LENGTH} characters.`,
-      });
+      return reject(
+        400,
+        `Name cannot exceed ${MAX_NAME_LENGTH} characters.`,
+        "NAME_TOO_LONG",
+        { nameLength: normalizedName.length },
+      );
     }
+
+    log("NAME_VALIDATION_PASSED");
 
     /* =====================================
        8. VALIDATE VEHICLE TYPE
@@ -251,11 +320,17 @@ export const applyAsCourier = async (req, res) => {
     const selectedVehicleType = vehicleType || "Bike";
 
     if (!ALLOWED_VEHICLE_TYPES.includes(selectedVehicleType)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid vehicle type.",
-      });
+      return reject(
+        400,
+        "Invalid vehicle type.",
+        "VEHICLE_TYPE_INVALID",
+        { receivedVehicleType: selectedVehicleType },
+      );
     }
+
+    log("VEHICLE_TYPE_VALIDATION_PASSED", {
+      vehicleType: selectedVehicleType,
+    });
 
     /* =====================================
        9. VALIDATE VEHICLE NUMBER
@@ -268,10 +343,12 @@ export const applyAsCourier = async (req, res) => {
         vehicleNumber !== undefined &&
         typeof vehicleNumber !== "string"
       ) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid vehicle number.",
-        });
+        return reject(
+          400,
+          "Invalid vehicle number.",
+          "VEHICLE_NUMBER_INVALID_TYPE",
+          { receivedType: typeof vehicleNumber },
+        );
       }
 
       normalizedVehicleNumber = (vehicleNumber || "")
@@ -283,72 +360,89 @@ export const applyAsCourier = async (req, res) => {
         normalizedVehicleNumber.length >
         MAX_VEHICLE_NUMBER_LENGTH
       ) {
-        return res.status(400).json({
-          success: false,
-          message: "Vehicle number is too long.",
-        });
+        return reject(
+          400,
+          "Vehicle number is too long.",
+          "VEHICLE_NUMBER_TOO_LONG",
+          { vehicleNumberLength: normalizedVehicleNumber.length },
+        );
       }
     }
+
+    log("VEHICLE_NUMBER_VALIDATION_PASSED", {
+      vehicleNumberRequired: selectedVehicleType !== "Cycle",
+      vehicleNumberPresent: Boolean(normalizedVehicleNumber),
+    });
 
     /* =====================================
        10. VALIDATE SERVICE AREAS
     ===================================== */
 
-    const normalizedAreas =
-      normalizeServiceAreas(serviceAreas);
+    const normalizedAreas = normalizeServiceAreas(serviceAreas);
 
     if (normalizedAreas === null) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Invalid service areas. Maximum 20 areas allowed, each up to 80 characters.",
-      });
+      return reject(
+        400,
+        "Invalid service areas. Maximum 20 areas allowed, each up to 80 characters.",
+        "SERVICE_AREAS_VALIDATION_FAILED",
+      );
     }
+
+    log("SERVICE_AREAS_VALIDATION_PASSED", {
+      serviceAreasCount: normalizedAreas.length,
+    });
 
     /* =====================================
        11. CHECK EXISTING APPLICATION
     ===================================== */
+
+    log("EXISTING_APPLICATION_CHECK_STARTED");
 
     const existingCourier = await Courier.findOne({
       userId,
     }).select("_id verificationStatus");
 
     if (existingCourier) {
-      return res.status(409).json({
-        success: false,
-        message: "You already have a courier application.",
-        verificationStatus:
-          existingCourier.verificationStatus,
-      });
+      return reject(
+        409,
+        "You already have a courier application.",
+        "DUPLICATE_APPLICATION",
+        {
+          verificationStatus: existingCourier.verificationStatus,
+          response: {
+            verificationStatus: existingCourier.verificationStatus,
+          },
+        },
+      );
     }
+
+    log("NO_EXISTING_APPLICATION");
 
     /* =====================================
        12. CREATE COURIER PROFILE
     ===================================== */
 
+    log("COURIER_CREATE_STARTED", {
+      vehicleType: selectedVehicleType,
+      serviceAreasCount: normalizedAreas.length,
+      photoPresent: Boolean(photoUrl),
+    });
+
     const courier = await Courier.create({
       userId,
-
       name: normalizedName,
       phone: verifiedPhone,
-
-      // Cloudinary profile photo URL.
       photo: photoUrl,
-
       vehicleType: selectedVehicleType,
-
       vehicleNumber:
         selectedVehicleType === "Cycle"
           ? ""
           : normalizedVehicleNumber,
-
       serviceAreas: normalizedAreas,
-
       verificationStatus: "pending",
       status: "offline",
       isActive: false,
       isLocationSharing: false,
-
       documents: {
         aadhaar: {
           verified: false,
@@ -361,25 +455,40 @@ export const applyAsCourier = async (req, res) => {
 
     applicationCreated = true;
 
+    log("COURIER_CREATE_SUCCESS", {
+      courierId: String(courier._id),
+      verificationStatus: courier.verificationStatus,
+    });
+
     /* =====================================
        13. SEND SAFE RESPONSE
     ===================================== */
 
-    return res.status(201).json({
-      success: true,
-
-      message:
-        "Courier application submitted successfully. Please upload your identity documents.",
-
-      courier: safeCourierApplication(courier),
+    log("RESPONSE_SUCCESS", {
+      statusCode: 201,
+      totalElapsedMs: Date.now() - startedAt,
     });
 
+    return res.status(201).json({
+      success: true,
+      message:
+        "Courier application submitted successfully. Please upload your identity documents.",
+      courier: safeCourierApplication(courier),
+    });
   } catch (error) {
     /* =====================================
-       14. DUPLICATE APPLICATION
+       14. ERROR HANDLING
     ===================================== */
 
     if (error?.code === 11000) {
+      log("DUPLICATE_KEY_ERROR", {
+        code: error.code,
+        keyPattern: error.keyPattern || null,
+        keyValueFields: error.keyValue
+          ? Object.keys(error.keyValue)
+          : [],
+      });
+
       return res.status(409).json({
         success: false,
         message:
@@ -387,16 +496,21 @@ export const applyAsCourier = async (req, res) => {
       });
     }
 
-    console.error(
-      "Courier application error:",
-      error?.message,
-    );
+    console.error("[COURIER_APPLY] UNHANDLED_ERROR", {
+      requestId,
+      elapsedMs: Date.now() - startedAt,
+      name: error?.name,
+      message: error?.message,
+      code: error?.code,
+      stack: error?.stack,
+    });
 
     return res.status(500).json({
       success: false,
       message: "Unable to submit courier application.",
+      // Helpful for matching the API response with Render logs.
+      requestId,
     });
-
   } finally {
     /* =====================================
        15. CLEANUP FAILED PHOTO UPLOAD
@@ -406,10 +520,26 @@ export const applyAsCourier = async (req, res) => {
       !applicationCreated &&
       req.photoUploadedAssets?.length
     ) {
-      await cleanupUploadedAssets(
-        req.photoUploadedAssets,
-      );
+      log("PHOTO_CLEANUP_STARTED", {
+        assetCount: req.photoUploadedAssets.length,
+      });
+
+      try {
+        await cleanupUploadedAssets(req.photoUploadedAssets);
+        log("PHOTO_CLEANUP_SUCCESS");
+      } catch (cleanupError) {
+        console.error("[COURIER_APPLY] PHOTO_CLEANUP_FAILED", {
+          requestId,
+          message: cleanupError?.message,
+          stack: cleanupError?.stack,
+        });
+      }
     }
+
+    log("REQUEST_FINISHED", {
+      applicationCreated,
+      totalElapsedMs: Date.now() - startedAt,
+    });
   }
 };
 
@@ -458,10 +588,12 @@ export const getMyCourierApplication = async (req, res) => {
     });
 
   } catch (error) {
-    console.error(
-      "Get courier application error:",
-      error?.message,
-    );
+    console.error("[GET_MY_COURIER_APPLICATION] ERROR", {
+      message: error?.message,
+      name: error?.name,
+      code: error?.code,
+      stack: error?.stack,
+    });
 
     return res.status(500).json({
       success: false,
