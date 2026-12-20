@@ -1,4 +1,6 @@
+
 import mongoose from "mongoose";
+import crypto from "crypto";
 
 /* =========================================================
    COURIER KYC DOCUMENT SCHEMA
@@ -6,7 +8,6 @@ import mongoose from "mongoose";
 
 const courierDocumentSchema = new mongoose.Schema(
   {
-    // Private Cloudinary asset ID.
     publicId: {
       type: String,
       default: "",
@@ -31,8 +32,6 @@ const courierDocumentSchema = new mongoose.Schema(
       default: "",
     },
 
-    // Never expose a complete identity document number.
-    // Prefer storing only maskedNumber.
     documentNumber: {
       type: String,
       default: "",
@@ -82,7 +81,7 @@ const courierDocumentSchema = new mongoose.Schema(
   },
   {
     _id: false,
-  },
+  }
 );
 
 /* =========================================================
@@ -91,9 +90,7 @@ const courierDocumentSchema = new mongoose.Schema(
 
 const courierSchema = new mongoose.Schema(
   {
-    /* =====================================================
-       USER ACCOUNT CONNECTION
-    ===================================================== */
+    /* USER ACCOUNT */
 
     userId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -102,9 +99,16 @@ const courierSchema = new mongoose.Schema(
       unique: true,
     },
 
-    /* =====================================================
-       BASIC DETAILS
-    ===================================================== */
+    /* COURIER CODE */
+
+    code: {
+      type: String,
+      unique: true,
+      index: true,
+      immutable: true,
+    },
+
+    /* BASIC DETAILS */
 
     name: {
       type: String,
@@ -125,9 +129,7 @@ const courierSchema = new mongoose.Schema(
       default: "",
     },
 
-    /* =====================================================
-       VEHICLE
-    ===================================================== */
+    /* VEHICLE */
 
     vehicleType: {
       type: String,
@@ -142,9 +144,7 @@ const courierSchema = new mongoose.Schema(
       default: "",
     },
 
-    /* =====================================================
-       SERVICE AREA
-    ===================================================== */
+    /* SERVICE AREA */
 
     serviceAreas: [
       {
@@ -159,9 +159,7 @@ const courierSchema = new mongoose.Schema(
       min: 1,
     },
 
-    /* =====================================================
-       PRIVATE KYC DOCUMENTS
-    ===================================================== */
+    /* PRIVATE KYC DOCUMENTS */
 
     documents: {
       aadhaar: {
@@ -175,9 +173,7 @@ const courierSchema = new mongoose.Schema(
       },
     },
 
-    /* =====================================================
-       OVERALL VERIFICATION STATUS
-    ===================================================== */
+    /* VERIFICATION */
 
     verificationStatus: {
       type: String,
@@ -197,9 +193,7 @@ const courierSchema = new mongoose.Schema(
       default: null,
     },
 
-    /* =====================================================
-       REJECTION
-    ===================================================== */
+    /* REJECTION */
 
     rejectionReason: {
       type: String,
@@ -219,9 +213,7 @@ const courierSchema = new mongoose.Schema(
       default: null,
     },
 
-    /* =====================================================
-       VERIFICATION NOTES
-    ===================================================== */
+    /* VERIFICATION NOTES */
 
     verificationNote: {
       type: String,
@@ -230,9 +222,7 @@ const courierSchema = new mongoose.Schema(
       maxlength: 1000,
     },
 
-    /* =====================================================
-       AVAILABILITY
-    ===================================================== */
+    /* AVAILABILITY */
 
     status: {
       type: String,
@@ -241,19 +231,13 @@ const courierSchema = new mongoose.Schema(
       index: true,
     },
 
-    // New couriers remain inactive until admin approval.
     isActive: {
       type: Boolean,
       default: false,
     },
 
-    /* =====================================================
-       DELIVERY WORKLOAD
-    ===================================================== */
+    /* DELIVERY WORKLOAD */
 
-    // The current delivery is an Order in this implementation.
-    // A separate Delivery model can be introduced later if the
-    // delivery workflow is split into its own collection.
     activeDelivery: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Order",
@@ -268,19 +252,14 @@ const courierSchema = new mongoose.Schema(
       max: 5,
     },
 
-    /* =====================================================
-       CUSTOMER PRIVACY
-    ===================================================== */
+    /* CUSTOMER PRIVACY */
 
     showPhoneToCustomer: {
       type: Boolean,
       default: false,
     },
 
-    /* =====================================================
-       LIVE LOCATION (GEOJSON)
-       Coordinates: [longitude, latitude]
-    ===================================================== */
+    /* LIVE LOCATION */
 
     currentLocation: {
       type: {
@@ -305,9 +284,7 @@ const courierSchema = new mongoose.Schema(
       default: false,
     },
 
-    /* =====================================================
-       DELIVERY STATISTICS
-    ===================================================== */
+    /* DELIVERY STATISTICS */
 
     totalDeliveries: {
       type: Number,
@@ -328,9 +305,7 @@ const courierSchema = new mongoose.Schema(
       max: 5,
     },
 
-    /* =====================================================
-       ADMIN
-    ===================================================== */
+    /* ADMIN */
 
     joinedAt: {
       type: Date,
@@ -346,8 +321,21 @@ const courierSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
-  },
+  }
 );
+
+/* =========================================================
+   COURIER CODE GENERATOR
+========================================================= */
+
+// Example: ODK-7A91B2C4D6E8
+courierSchema.pre("validate", function (next) {
+  if (!this.code) {
+    this.code = `ODK-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
+  }
+
+  next();
+});
 
 /* =========================================================
    INDEXES
