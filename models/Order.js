@@ -198,6 +198,72 @@ const orderSchema = new mongoose.Schema(
   },
 },
 
+/* =====================================
+   DELIVERY OTP VERIFICATION
+===================================== */
+
+deliveryOtp: {
+  // One-way hash used to verify the OTP entered by the courier.
+  hash: {
+    type: String,
+    default: "",
+    select: false,
+  },
+
+  // AES-256-GCM encrypted OTP. Only the authenticated customer endpoint
+  // should decrypt and return this value. Never expose these fields to couriers.
+  encryptedValue: {
+    type: String,
+    default: "",
+    select: false,
+  },
+
+  iv: {
+    type: String,
+    default: "",
+    select: false,
+  },
+
+  authTag: {
+    type: String,
+    default: "",
+    select: false,
+  },
+
+  expiresAt: {
+    type: Date,
+    default: null,
+  },
+
+  sentAt: {
+    type: Date,
+    default: null,
+  },
+
+  verifiedAt: {
+    type: Date,
+    default: null,
+  },
+
+  attempts: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+
+  // Incremented each time an expired OTP is replaced.
+  generation: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+
+  isVerified: {
+    type: Boolean,
+    default: false,
+  },
+},
+
       location: {
         latitude: {
           type: Number,

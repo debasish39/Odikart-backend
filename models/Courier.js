@@ -98,7 +98,6 @@ const courierSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
-      unique: true,
     },
 
     /* =====================================================
@@ -107,7 +106,6 @@ const courierSchema = new mongoose.Schema(
 
     code: {
       type: String,
-      unique: true,
       immutable: true,
       trim: true,
     },

@@ -181,6 +181,132 @@ const ACTIVE_COURIER_STATUSES = [
 ];
 
 /* =========================================================
+   DELIVERY OTP HELPERS
+   DELIVERY_OTP_ENCRYPTION_KEY must be a 32-byte hex string.
+========================================================= */
+
+const DELIVERY_OTP_TTL_MS = 5 * 60 * 1000;
+const DELIVERY_OTP_MAX_ATTEMPTS = 5;
+
+const getDeliveryOtpEncryptionKey = () => {
+  const rawKey = String(process.env.DELIVERY_OTP_ENCRYPTION_KEY || "").trim();
+
+  if (!/^[a-fA-F0-9]{64}$/.test(rawKey)) {
+    throw new Error(
+      "DELIVERY_OTP_ENCRYPTION_KEY must be configured as exactly 64 hexadecimal characters."
+    );
+  }
+
+  return Buffer.from(rawKey, "hex");
+};
+
+const encryptDeliveryOtp = (otp) => {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv(
+    "aes-256-gcm",
+    getDeliveryOtpEncryptionKey(),
+    iv
+  );
+
+  const encrypted = Buffer.concat([
+    cipher.update(String(otp), "utf8"),
+    cipher.final(),
+  ]);
+
+  return {
+    encryptedValue: encrypted.toString("hex"),
+    iv: iv.toString("hex"),
+    authTag: cipher.getAuthTag().toString("hex"),
+  };
+};
+
+const decryptDeliveryOtp = (otpData) => {
+  if (
+    !otpData?.encryptedValue ||
+    !otpData?.iv ||
+    !otpData?.authTag
+  ) {
+    return null;
+  }
+
+  const decipher = crypto.createDecipheriv(
+    "aes-256-gcm",
+    getDeliveryOtpEncryptionKey(),
+    Buffer.from(otpData.iv, "hex")
+  );
+
+  decipher.setAuthTag(Buffer.from(otpData.authTag, "hex"));
+
+  return Buffer.concat([
+    decipher.update(Buffer.from(otpData.encryptedValue, "hex")),
+    decipher.final(),
+  ]).toString("utf8");
+};
+
+const hashDeliveryOtp = (otp) =>
+  crypto.createHash("sha256").update(String(otp)).digest("hex");
+
+const createDeliveryOtpPayload = () => {
+  const otp = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+  const encrypted = encryptDeliveryOtp(otp);
+  const now = new Date();
+
+  return {
+    otp,
+    fields: {
+      "deliveryOtp.hash": hashDeliveryOtp(otp),
+      "deliveryOtp.encryptedValue": encrypted.encryptedValue,
+      "deliveryOtp.iv": encrypted.iv,
+      "deliveryOtp.authTag": encrypted.authTag,
+      "deliveryOtp.expiresAt": new Date(now.getTime() + DELIVERY_OTP_TTL_MS),
+      "deliveryOtp.sentAt": now,
+      "deliveryOtp.verifiedAt": null,
+      "deliveryOtp.attempts": 0,
+      "deliveryOtp.isVerified": false,
+      "deliveryOtp.generation": 1,
+    },
+  };
+};
+
+const regenerateDeliveryOtp = async (order) => {
+  const nextGeneration = Number(order.deliveryOtp?.generation || 0) + 1;
+  const generated = createDeliveryOtpPayload();
+  generated.fields["deliveryOtp.generation"] = nextGeneration;
+
+  const updated = await Order.findOneAndUpdate(
+    {
+      _id: order._id,
+      status: "Out for Delivery",
+      "deliveryOtp.isVerified": { $ne: true },
+      $or: [
+        { "deliveryOtp.expiresAt": { $lte: new Date() } },
+        { "deliveryOtp.expiresAt": null },
+        { "deliveryOtp.hash": { $exists: false } },
+        { "deliveryOtp.hash": "" },
+      ],
+    },
+    { $set: generated.fields },
+    { new: true, runValidators: true }
+  ).select(
+    "+deliveryOtp.hash +deliveryOtp.encryptedValue +deliveryOtp.iv +deliveryOtp.authTag"
+  );
+
+  return updated;
+};
+
+const removePrivateDeliveryOtpFields = (orderObject) => {
+  if (!orderObject?.deliveryOtp) return orderObject;
+
+  delete orderObject.deliveryOtp.hash;
+  delete orderObject.deliveryOtp.encryptedValue;
+  delete orderObject.deliveryOtp.iv;
+  delete orderObject.deliveryOtp.authTag;
+
+  return orderObject;
+};
+
+
+/* =========================================================
    SAVE ORDER
 ========================================================= */
 
@@ -1427,6 +1553,9 @@ export const getSingleOrder = async (req, res) => {
     ========================================= */
 
     const order = await Order.findById(id)
+      .select(
+        "+deliveryOtp.hash +deliveryOtp.encryptedValue +deliveryOtp.iv +deliveryOtp.authTag"
+      )
       .populate({
         path: "userId",
         select: "firstName lastName email phone image",
@@ -1517,9 +1646,11 @@ export const getSingleOrder = async (req, res) => {
     if (role === "admin") {
       console.log("✅ ADMIN ACCESS GRANTED");
 
+      const adminOrder = removePrivateDeliveryOtpFields(order.toObject());
+
       return res.status(200).json({
         success: true,
-        order,
+        order: adminOrder,
       });
     }
 
@@ -1542,13 +1673,50 @@ export const getSingleOrder = async (req, res) => {
     console.log("Is Order Customer:", isOrderCustomer);
 
     if (isOrderCustomer) {
-      console.log(
-        "✅ CUSTOMER ACCESS GRANTED"
-      );
+      console.log("✅ CUSTOMER ACCESS GRANTED");
+
+      let customerOrder = order;
+      let latestOtp = null;
+
+      if (order.status === "Out for Delivery" && order.deliveryOtp?.isVerified !== true) {
+        const expired =
+          !order.deliveryOtp?.expiresAt ||
+          new Date(order.deliveryOtp.expiresAt).getTime() <= Date.now();
+
+        if (expired) {
+          const regenerated = await regenerateDeliveryOtp(order);
+          if (regenerated) customerOrder = regenerated;
+          else {
+            customerOrder = await Order.findById(id).select(
+              "+deliveryOtp.hash +deliveryOtp.encryptedValue +deliveryOtp.iv +deliveryOtp.authTag"
+            );
+          }
+        }
+
+        if (customerOrder?.deliveryOtp?.expiresAt &&
+            new Date(customerOrder.deliveryOtp.expiresAt).getTime() > Date.now()) {
+          latestOtp = decryptDeliveryOtp(customerOrder.deliveryOtp);
+        }
+      }
+
+      const customerOrderObject = customerOrder.toObject();
+      removePrivateDeliveryOtpFields(customerOrderObject);
+
+      if (customerOrderObject.deliveryOtp) {
+        customerOrderObject.deliveryOtp.code = latestOtp;
+        customerOrderObject.deliveryOtp.expiresInSeconds = latestOtp
+          ? Math.max(
+              0,
+              Math.ceil(
+                (new Date(customerOrder.deliveryOtp.expiresAt).getTime() - Date.now()) / 1000
+              )
+            )
+          : 0;
+      }
 
       return res.status(200).json({
         success: true,
-        order,
+        order: customerOrderObject,
       });
     }
 
@@ -1577,7 +1745,7 @@ export const getSingleOrder = async (req, res) => {
       );
 
       const sellerOrder = {
-        ...order.toObject(),
+        ...removePrivateDeliveryOtpFields(order.toObject()),
 
         // Only this seller's products
         items: sellerItems,
@@ -1666,10 +1834,11 @@ export const trackOrder = async (req, res) => {
       });
     }
 
+    const publicOrder = removePrivateDeliveryOtpFields(order.toObject());
+
     return res.status(200).json({
       success: true,
-
-      order,
+      order: publicOrder,
     });
   } catch (error) {
     return res.status(500).json({
@@ -5041,6 +5210,7 @@ export const getMyCourierDeliveries = async (req, res) => {
         ],
       },
     })
+      .select("-deliveryOtp")
       .sort({ createdAt: -1 })
       .lean();
 
@@ -5071,7 +5241,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
   try {
     const userId = req.user?._id;
     const { orderId } = req.params;
-    const { status, remark = "" } = req.body || {};
+    const { status, remark = "", deliveryOtp } = req.body || {};
 
     // 1. Authentication
     if (!userId) {
@@ -5133,7 +5303,9 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
     const order = await Order.findOne({
       _id: orderId,
       "shipping.courier": courier._id,
-    });
+    }).select(
+      "+deliveryOtp.hash +deliveryOtp.encryptedValue +deliveryOtp.iv +deliveryOtp.authTag"
+    );
 
     if (!order) {
       return res.status(404).json({
@@ -5155,6 +5327,65 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
+    // Delivery OTP is mandatory only for the final Out for Delivery -> Delivered transition.
+    if (status === "Delivered") {
+      const suppliedOtp = String(deliveryOtp || "").trim();
+
+      if (!/^\d{6}$/.test(suppliedOtp)) {
+        return res.status(400).json({
+          success: false,
+          code: "DELIVERY_OTP_REQUIRED",
+          message: "Enter the customer's current 6-digit delivery OTP.",
+        });
+      }
+
+      if (!order.deliveryOtp?.hash || !order.deliveryOtp?.expiresAt) {
+        return res.status(409).json({
+          success: false,
+          code: "DELIVERY_OTP_NOT_GENERATED",
+          message: "Delivery OTP is not available. Ask the customer to refresh the order screen.",
+        });
+      }
+
+      if (new Date(order.deliveryOtp.expiresAt).getTime() <= Date.now()) {
+        await regenerateDeliveryOtp(order);
+        return res.status(400).json({
+          success: false,
+          code: "DELIVERY_OTP_EXPIRED",
+          message: "This OTP has expired. Ask the customer to use the latest OTP.",
+        });
+      }
+
+      if (Number(order.deliveryOtp.attempts || 0) >= DELIVERY_OTP_MAX_ATTEMPTS) {
+        return res.status(429).json({
+          success: false,
+          code: "DELIVERY_OTP_ATTEMPTS_EXCEEDED",
+          message: "Too many incorrect attempts. Wait for the next OTP to be generated.",
+        });
+      }
+
+      const expectedHash = Buffer.from(String(order.deliveryOtp.hash), "hex");
+      const suppliedHash = Buffer.from(hashDeliveryOtp(suppliedOtp), "hex");
+      const validOtp =
+        expectedHash.length === suppliedHash.length &&
+        crypto.timingSafeEqual(expectedHash, suppliedHash);
+
+      if (!validOtp) {
+        order.deliveryOtp.attempts = Number(order.deliveryOtp.attempts || 0) + 1;
+        await order.save();
+
+        return res.status(400).json({
+          success: false,
+          code: "INVALID_DELIVERY_OTP",
+          attemptsRemaining: Math.max(
+            0,
+            DELIVERY_OTP_MAX_ATTEMPTS - Number(order.deliveryOtp.attempts || 0)
+          ),
+          message: "Incorrect delivery OTP.",
+        });
+      }
+    }
+
     const now = new Date();
 
     // 8. Prepare timestamps
@@ -5169,9 +5400,23 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
 
     if (status === "Out for Delivery") {
       updateFields["timeline.outForDeliveryAt"] = now;
+
+      const generated = createDeliveryOtpPayload();
+      updateFields["deliveryOtp.hash"] = generated.fields["deliveryOtp.hash"];
+      updateFields["deliveryOtp.encryptedValue"] = generated.fields["deliveryOtp.encryptedValue"];
+      updateFields["deliveryOtp.iv"] = generated.fields["deliveryOtp.iv"];
+      updateFields["deliveryOtp.authTag"] = generated.fields["deliveryOtp.authTag"];
+      updateFields["deliveryOtp.expiresAt"] = generated.fields["deliveryOtp.expiresAt"];
+      updateFields["deliveryOtp.sentAt"] = generated.fields["deliveryOtp.sentAt"];
+      updateFields["deliveryOtp.verifiedAt"] = null;
+      updateFields["deliveryOtp.attempts"] = 0;
+      updateFields["deliveryOtp.isVerified"] = false;
+      updateFields["deliveryOtp.generation"] = Number(order.deliveryOtp?.generation || 0) + 1;
     }
 
     if (status === "Delivered") {
+      updateFields["deliveryOtp.isVerified"] = true;
+      updateFields["deliveryOtp.verifiedAt"] = now;
       updateFields["shipping.deliveredAt"] = now;
       updateFields.deliveredAt = now;
       updateFields["timeline.deliveredAt"] = now;
@@ -5182,28 +5427,30 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
 
     // 10. Atomic order update
     // This prevents duplicate or concurrent status transitions.
-    const updatedOrder = await Order.findOneAndUpdate(
-      {
-        _id: orderId,
-        "shipping.courier": courier._id,
-        status: currentStatus,
+
+const updatedOrder = await Order.findOneAndUpdate(
+  {
+    _id: orderId,
+    "shipping.courier": courier._id,
+    status: currentStatus,
+  },
+  {
+    $set: updateFields,
+    $push: {
+      statusHistory: {
+        status,
+        date: now,
+        updatedBy: userId,
+        remark: safeRemark,
       },
-      {
-        $set: updateFields,
-        $push: {
-          statusHistory: {
-            status,
-            date: now,
-            updatedBy: userId,
-            remark: safeRemark,
-          },
-        },
-      },
-      {
-        new: true,
-        runValidators: true,
-      }
-    );
+    },
+  },
+  {
+    new: true,
+    runValidators: true,
+  }
+);
+
 
     if (!updatedOrder) {
       return res.status(409).json({
@@ -5261,7 +5508,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: `Delivery status updated to ${status}.`,
-      order: updatedOrder,
+      order: removePrivateDeliveryOtpFields(updatedOrder.toObject()),
     });
 
   } catch (error) {
