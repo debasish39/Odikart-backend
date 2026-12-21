@@ -5198,22 +5198,20 @@ export const getMyCourierDeliveries = async (req, res) => {
       });
     }
 
-    const orders = await Order.find({
-      "shipping.courier": courier._id,
-      status: {
-        $in: [
-          "Ready for Pickup",
-          "Shipped",
-          "In Transit",
-          "Out for Delivery",
-          "Delivered",
-        ],
-      },
-    })
-      .select("-deliveryOtp")
-      .sort({ createdAt: -1 })
-      .lean();
-
+const orders = await Order.find({
+  "shipping.courier": courier._id,
+  status: {
+    $in: [
+      "Ready for Pickup",
+      "Shipped",
+      "In Transit",
+      "Out for Delivery",
+      "Delivered",
+    ],
+  },
+})
+  .sort({ createdAt: -1 })
+  .lean();
     return res.status(200).json({
       success: true,
       count: orders.length,
