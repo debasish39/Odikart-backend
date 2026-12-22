@@ -21,6 +21,7 @@ import { processPendingReferralRewards } from "../utils/referralRewardService.js
 import { createOrderNotification } from "../utils/notificationService.js";
 import { notifyAdminsSafely } from "../utils/adminNotificationService.js";
 import { calculateOrderFinancials } from "../utils/financialCalculationService.js";
+import { firebaseMessaging } from "../config/firebaseAdmin.js";
 /* =========================================================
    CUSTOM ORDER VALIDATION ERROR
 ========================================================= */
@@ -3339,6 +3340,11 @@ try {
    ANDROID PUSH NOTIFICATION
 ========================================================= */
 
+// Add this named import with the other imports at the top of OrderController.js.
+// This path assumes OrderController.js is inside your controllers/ directory.
+
+
+
 export const assignCourier = async (req, res) => {
   try {
     /* =====================================================
@@ -3668,6 +3674,12 @@ export const assignCourier = async (req, res) => {
         ),
       ];
 
+      console.log("COURIER FCM TOKEN CHECK:", {
+        courierId: String(courier._id),
+        savedTokenCount: (courier.fcmTokens || []).length,
+        androidTokenCount: tokens.length,
+      });
+
       if (tokens.length > 0) {
         const response =
           await firebaseMessaging.sendEachForMulticast({
@@ -3701,6 +3713,17 @@ export const assignCourier = async (req, res) => {
           orderNumber: order.orderNumber,
           successCount: response.successCount,
           failureCount: response.failureCount,
+        });
+
+        response.responses.forEach((result, index) => {
+          if (!result.success) {
+            console.error("COURIER FCM TOKEN SEND FAILED:", {
+              courierId: String(courier._id),
+              tokenIndex: index,
+              code: result.error?.code || "unknown",
+              message: result.error?.message || "Unknown FCM error",
+            });
+          }
         });
 
         /* =============================================
@@ -3826,7 +3849,6 @@ export const assignCourier = async (req, res) => {
     });
   }
 };
-
 
 /* =========================================================
    ASSIGN COURIER COMPANY
