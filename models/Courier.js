@@ -127,7 +127,31 @@ const courierSchema = new mongoose.Schema(
       trim: true,
       maxlength: 20,
     },
+/* =====================================================
+   PUSH NOTIFICATIONS
+===================================================== */
 
+fcmTokens: {
+  type: [
+    {
+      token: {
+        type: String,
+        required: true,
+      },
+      platform: {
+        type: String,
+        enum: ["android", "ios"],
+        default: "android",
+      },
+      updatedAt: {
+        type: Date,
+        default: Date.now,
+      },
+    },
+  ],
+  default: [],
+  select: false,
+},
     photo: {
       type: String,
       default: "",

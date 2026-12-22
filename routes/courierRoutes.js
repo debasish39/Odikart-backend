@@ -22,7 +22,10 @@ import {
   reactivateCourier,
   canCourierReceiveOrder,
 } from "../controllers/courierController.js";
-
+import {
+  registerFcmToken,
+  removeFcmToken,
+} from "../controllers/courierNotificationController.js";
 /* =========================================
    COURIER ONBOARDING
 ========================================= */
@@ -161,7 +164,19 @@ router.put("/admin/kyc/:id/reject", protectAdmin, rejectCourierKyc);
 
    Only verified and active couriers can change availability.
 ========================================================= */
+// Register Android device notification token.
+router.post(
+  "/fcm-token",
+  verifiedCourierAuth,
+  registerFcmToken
+);
 
+// Remove device notification token.
+router.delete(
+  "/fcm-token",
+  verifiedCourierAuth,
+  removeFcmToken
+);
 router.put("/availability/online", verifiedCourierAuth, setCourierAvailable);
 
 router.put("/availability/offline", verifiedCourierAuth, setCourierOffline);

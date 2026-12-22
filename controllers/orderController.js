@@ -3332,6 +3332,13 @@ try {
    ADMIN ONLY
 ========================================================= */
 
+
+/* =========================================================
+   ASSIGN COURIER
+   ADMIN ONLY
+   ANDROID PUSH NOTIFICATION
+========================================================= */
+
 export const assignCourier = async (req, res) => {
   try {
     /* =====================================================
@@ -3383,50 +3390,6 @@ export const assignCourier = async (req, res) => {
 
     const order = await Order.findById(orderId);
 
-    /* =====================================================
-       COURIER ASSIGNMENT DEBUG
-       Helps compare the frontend snapshot with the
-       authoritative order document read by this API.
-       Do not log customer address, phone, or email.
-    ===================================================== */
-
-    console.log("\\n========== ODikart COURIER ASSIGNMENT DEBUG ==========");
-    console.log("Timestamp:", new Date().toISOString());
-    console.log("Process ID:", process.pid);
-    console.log("Database:", {
-      name: mongoose.connection?.name || "unknown",
-      host: mongoose.connection?.host || "unknown",
-      readyState: mongoose.connection?.readyState,
-    });
-    console.log("Request:", {
-      orderId: String(orderId),
-      courierId: String(courierId),
-      adminId: req.user?._id?.toString(),
-      adminRole: req.user?.role,
-    });
-
-    if (order) {
-      console.log("Order snapshot from database:", {
-        id: order._id?.toString(),
-        orderNumber: order.orderNumber,
-        status: order.status,
-        shippingCourier: order.shipping?.courier?.toString?.() || order.shipping?.courier || null,
-        courierName: order.shipping?.courierName || "",
-        trackingNumber: order.shipping?.trackingNumber || "",
-        assignedAt: order.shipping?.assignedAt || null,
-        statusHistory: (order.statusHistory || []).slice(-6).map((entry) => ({
-          status: entry.status,
-          date: entry.date,
-          updatedBy: entry.updatedBy?.toString?.() || entry.updatedBy || null,
-          remark: entry.remark || "",
-        })),
-      });
-    } else {
-      console.log("Order lookup result: NOT FOUND");
-    }
-
-    console.log("======================================================\\n");
-
     if (!order) {
       return res.status(404).json({
         success: false,
@@ -3434,25 +3397,24 @@ export const assignCourier = async (req, res) => {
       });
     }
 
+    console.log("========== COURIER ASSIGNMENT ==========");
+
+    console.log("Request:", {
+      orderId: String(orderId),
+      courierId: String(courierId),
+      adminId: req.user?._id?.toString(),
+    });
+
+    console.log("Order:", {
+      orderNumber: order.orderNumber,
+      status: order.status,
+    });
+
     /* =====================================================
-       5. ORDER STATUS
-       Courier assignment is allowed only after packing.
+       5. ORDER STATUS CHECK
     ===================================================== */
 
     if (order.status !== "Ready for Pickup") {
-      console.warn("[ODikart Courier Debug] Assignment blocked by database status:", {
-        orderId: order._id?.toString(),
-        orderNumber: order.orderNumber,
-        databaseStatus: order.status,
-        expectedStatus: "Ready for Pickup",
-        latestStatusHistory: (order.statusHistory || []).slice(-4).map((entry) => ({
-          status: entry.status,
-          date: entry.date,
-          updatedBy: entry.updatedBy?.toString?.() || entry.updatedBy || null,
-          remark: entry.remark || "",
-        })),
-      });
-
       return res.status(400).json({
         success: false,
         code: "ORDER_NOT_READY_FOR_PICKUP",
@@ -3462,9 +3424,14 @@ export const assignCourier = async (req, res) => {
 
     /* =====================================================
        6. FIND COURIER
+
+       IMPORTANT:
+       fcmTokens has select: false in the schema.
+       Explicitly select it to send push notifications.
     ===================================================== */
 
-    const courier = await Courier.findById(courierId);
+    const courier = await Courier.findById(courierId)
+      .select("+fcmTokens");
 
     if (!courier) {
       return res.status(404).json({
@@ -3518,15 +3485,19 @@ export const assignCourier = async (req, res) => {
     if (estimatedDelivery) {
       const rawDate = String(estimatedDelivery).trim();
 
-      /*
-        Frontend normally sends YYYY-MM-DD.
-        Parse it as a local date so the displayed date does
-        not move backward because of UTC conversion.
-      */
       if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
-        const [year, month, day] = rawDate.split("-").map(Number);
+        const [year, month, day] = rawDate
+          .split("-")
+          .map(Number);
 
-        estimatedDate = new Date(year, month - 1, day, 23, 59, 59);
+        estimatedDate = new Date(
+          year,
+          month - 1,
+          day,
+          23,
+          59,
+          59
+        );
       } else {
         estimatedDate = new Date(rawDate);
       }
@@ -3550,11 +3521,8 @@ export const assignCourier = async (req, res) => {
 
     /* =====================================================
        9. GENERATE TRACKING NUMBER
-       Backend owns outbound tracking generation.
     ===================================================== */
 
-    // Keep an existing logistics-company tracking number/URL.
-    // Generate OdiKart tracking only when no carrier tracking exists.
     const trackingNumber =
       String(order.shipping?.trackingNumber || "").trim() ||
       (order.orderNumber
@@ -3563,7 +3531,9 @@ export const assignCourier = async (req, res) => {
 
     const trackingUrl =
       String(order.shipping?.trackingUrl || "").trim() ||
-      `${TRACK_ORDER_URL}/${encodeURIComponent(order.orderNumber || "")}`;
+      `${TRACK_ORDER_URL}/${encodeURIComponent(
+        order.orderNumber || ""
+      )}`;
 
     /* =====================================================
        10. ENSURE SHIPPING OBJECT
@@ -3574,33 +3544,23 @@ export const assignCourier = async (req, res) => {
     }
 
     /* =====================================================
-       11. ASSIGN COURIER TO ORDER
+       11. PREPARE ORDER ASSIGNMENT
     ===================================================== */
 
     order.shipping.courier = courier._id;
     order.shipping.courierName = courier.name;
     order.shipping.trackingNumber = trackingNumber;
     order.shipping.trackingUrl = trackingUrl;
+    order.shipping.assignedAt = new Date();
 
     if (estimatedDate) {
       order.shipping.estimatedDelivery = estimatedDate;
     }
 
-    /*
-      Customer live tracking starts only after courier
-      assignment. The courier itself is marked busy.
-    */
-    order.shipping.assignedAt = new Date();
-
-    /* =====================================================
-       12. MOVE ORDER TO SHIPPED
-       Ready for Pickup -> Shipped
-    ===================================================== */
-
     order.status = "Shipped";
 
     /* =====================================================
-       13. STATUS HISTORY
+       12. STATUS HISTORY
     ===================================================== */
 
     if (!Array.isArray(order.statusHistory)) {
@@ -3616,12 +3576,11 @@ export const assignCourier = async (req, res) => {
     });
 
     /* =====================================================
-       14. SAVE ORDER SAFELY
-       Use a conditional atomic update so a stale order document
-       cannot overwrite a newer status written by another request.
-    ===================================================== */
+       13. ATOMIC ORDER UPDATE
 
-    const previousStatus = "Ready for Pickup";
+       Prevents duplicate assignment when concurrent
+       requests try to update the same order.
+    ===================================================== */
 
     const updatedOrder = await Order.findOneAndUpdate(
       {
@@ -3636,10 +3595,14 @@ export const assignCourier = async (req, res) => {
           "shipping.trackingNumber": trackingNumber,
           "shipping.trackingUrl": trackingUrl,
           "shipping.assignedAt": new Date(),
+
           ...(estimatedDate
-            ? { "shipping.estimatedDelivery": estimatedDate }
+            ? {
+                "shipping.estimatedDelivery": estimatedDate,
+              }
             : {}),
         },
+
         $push: {
           statusHistory: {
             status: "Shipped",
@@ -3653,15 +3616,13 @@ export const assignCourier = async (req, res) => {
       {
         new: true,
         runValidators: true,
-      },
+      }
     );
 
-    console.log("📝 COURIER ORDER UPDATE RESULT", {
-      orderId: order._id?.toString(),
-      orderNumber: order.orderNumber,
-      previousStatus,
-      newStatus: updatedOrder?.status || null,
+    console.log("ORDER UPDATE RESULT:", {
+      orderId: String(order._id),
       updated: Boolean(updatedOrder),
+      status: updatedOrder?.status || null,
     });
 
     if (!updatedOrder) {
@@ -3673,15 +3634,13 @@ export const assignCourier = async (req, res) => {
       });
     }
 
-    // Use the fresh database document for notification and response.
+    // Use the fresh database document.
     order.status = updatedOrder.status;
     order.shipping = updatedOrder.shipping;
     order.statusHistory = updatedOrder.statusHistory;
 
     /* =====================================================
-       15. MAKE COURIER BUSY
-       GPS sharing remains off until the courier app starts
-       the delivery.
+       14. MAKE COURIER BUSY
     ===================================================== */
 
     courier.status = "busy";
@@ -3690,24 +3649,137 @@ export const assignCourier = async (req, res) => {
 
     await courier.save();
 
-/* Notify customer after successful courier assignment */
-try {
-  await createOrderNotification({
-    userId: order.userId,
-    orderId: order._id,
-    title: "Order Shipped 🚚",
-    message: `Your order ${order.orderNumber} has been shipped.`,
-    link: `/orders/${order._id}`,
-  });
-} catch (notificationError) {
-  console.error(
-    "Courier assignment notification failed:",
-    notificationError
-  );
-}
+    /* =====================================================
+       15. SEND ANDROID PUSH NOTIFICATION TO COURIER
+
+       Notification failure must never fail assignment.
+    ===================================================== */
+
+    try {
+      const tokens = [
+        ...new Set(
+          (courier.fcmTokens || [])
+            .filter(
+              (item) =>
+                item?.token &&
+                item.platform === "android"
+            )
+            .map((item) => item.token)
+        ),
+      ];
+
+      if (tokens.length > 0) {
+        const response =
+          await firebaseMessaging.sendEachForMulticast({
+            tokens,
+
+            notification: {
+              title: "New Delivery Assigned! 🚚",
+              body: `Order ${order.orderNumber} has been assigned to you. Open the app to view details.`,
+            },
+
+            data: {
+              type: "ORDER_ASSIGNED",
+              orderId: String(order._id),
+              orderNumber: String(order.orderNumber || ""),
+              screen: "order-details",
+            },
+
+            android: {
+              priority: "high",
+
+              notification: {
+                channelId: "order_assignments",
+                sound: "new_order",
+                defaultVibrateTimings: true,
+              },
+            },
+          });
+
+        console.log("COURIER PUSH NOTIFICATION RESULT:", {
+          courierId: String(courier._id),
+          orderNumber: order.orderNumber,
+          successCount: response.successCount,
+          failureCount: response.failureCount,
+        });
+
+        /* =============================================
+           REMOVE INVALID / EXPIRED FCM TOKENS
+        ============================================= */
+
+        const invalidTokens = response.responses
+          .map((result, index) => {
+            if (
+              !result.success &&
+              [
+                "messaging/registration-token-not-registered",
+                "messaging/invalid-registration-token",
+              ].includes(result.error?.code)
+            ) {
+              return tokens[index];
+            }
+
+            return null;
+          })
+          .filter(Boolean);
+
+        if (invalidTokens.length > 0) {
+          await Courier.updateOne(
+            {
+              _id: courier._id,
+            },
+            {
+              $pull: {
+                fcmTokens: {
+                  token: {
+                    $in: invalidTokens,
+                  },
+                },
+              },
+            }
+          );
+
+          console.log(
+            "Removed invalid courier FCM tokens:",
+            invalidTokens.length
+          );
+        }
+      } else {
+        console.log(
+          "No Android FCM tokens registered for courier:",
+          String(courier._id)
+        );
+      }
+    } catch (pushError) {
+      console.error(
+        "COURIER PUSH NOTIFICATION FAILED:",
+        pushError?.message || pushError
+      );
+    }
 
     /* =====================================================
-       16. RESPONSE
+       16. EXISTING CUSTOMER NOTIFICATION
+
+       Preserve the existing customer notification.
+    ===================================================== */
+
+    try {
+      await createOrderNotification({
+        userId: order.userId,
+        orderId: order._id,
+        title: "Order Shipped 🚚",
+        message: `Your order ${order.orderNumber} has been shipped.`,
+        link: `/orders/${order._id}`,
+      });
+    } catch (notificationError) {
+      console.error(
+        "Customer courier assignment notification failed:",
+        notificationError?.message || notificationError
+      );
+    }
+
+    /* =====================================================
+       17. SUCCESS RESPONSE
     ===================================================== */
 
     return res.status(200).json({
@@ -3725,7 +3797,8 @@ try {
         vehicleType: courier.vehicleType,
         vehicleNumber: courier.vehicleNumber,
         serviceAreas: courier.serviceAreas,
-        estimatedDeliveryMinutes: courier.estimatedDeliveryMinutes,
+        estimatedDeliveryMinutes:
+          courier.estimatedDeliveryMinutes,
         status: courier.status,
         verificationStatus: courier.verificationStatus,
         isActive: courier.isActive,
@@ -3739,13 +3812,21 @@ try {
       },
     });
   } catch (error) {
+    console.error("ASSIGN COURIER ERROR:", error);
+
     return res.status(500).json({
       success: false,
-      message: error.message || "Failed to assign courier",
-      error: process.env.NODE_ENV === "development" ? error.message : undefined,
+      message:
+        error.message || "Failed to assign courier",
+
+      error:
+        process.env.NODE_ENV === "development"
+          ? error.message
+          : undefined,
     });
   }
 };
+
 
 /* =========================================================
    ASSIGN COURIER COMPANY
