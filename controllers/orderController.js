@@ -5350,20 +5350,24 @@ export const getMyCourierDeliveries = async (req, res) => {
       });
     }
 
-const orders = await Order.find({
-  "shipping.courier": courier._id,
-  status: {
-    $in: [
-      "Ready for Pickup",
-      "Shipped",
-      "In Transit",
-      "Out for Delivery",
-      "Delivered",
-    ],
-  },
-})
-  .sort({ createdAt: -1 })
-  .lean();
+    const orders = await Order.find({
+      "shipping.courier": courier._id,
+      status: {
+        $in: [
+          "Ready for Pickup",
+          "Shipped",
+          "In Transit",
+          "Out for Delivery",
+          "Delivered",
+        ],
+      },
+      "shipping.assignmentStatus": {
+        $in: ["pending", "accepted", null],
+      },
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+
     return res.status(200).json({
       success: true,
       count: orders.length,
@@ -5378,8 +5382,238 @@ const orders = await Order.find({
     });
   }
 };
+export const acceptCourierDelivery = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const { orderId } = req.params;
 
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+    }
 
+    const courier = await Courier.findOne({ userId });
+
+    if (!courier) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier profile not found.",
+      });
+    }
+
+    if (
+      courier.verificationStatus !== "verified" ||
+      courier.isActive !== true ||
+      courier.status === "suspended"
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Your courier account is not eligible.",
+      });
+    }
+
+    if (String(courier.activeDelivery) !== String(orderId)) {
+      return res.status(409).json({
+        success: false,
+        message: "This delivery is no longer reserved for you.",
+      });
+    }
+
+    // Change courier from available to busy.
+    const reservedCourier = await Courier.findOneAndUpdate(
+      {
+        _id: courier._id,
+        status: "available",
+        activeDelivery: orderId,
+        isActive: true,
+        verificationStatus: "verified",
+      },
+      {
+        $set: { status: "busy" },
+      },
+      { new: true }
+    );
+
+    if (!reservedCourier) {
+      return res.status(409).json({
+        success: false,
+        message: "Courier is not available to accept this delivery.",
+      });
+    }
+
+    // Accept only a pending assignment belonging to this courier.
+    const order = await Order.findOneAndUpdate(
+      {
+        _id: orderId,
+        status: "Ready for Pickup",
+        "shipping.courier": courier._id,
+        "shipping.assignmentStatus": "pending",
+      },
+      {
+        $set: {
+          "shipping.assignmentStatus": "accepted",
+          "shipping.acceptedAt": new Date(),
+          "shipping.rejectedAt": null,
+          "shipping.rejectionReason": "",
+        },
+      },
+      { new: true }
+    );
+
+    if (!order) {
+      // Restore courier availability if the assignment was not accepted.
+      await Courier.updateOne(
+        {
+          _id: courier._id,
+          activeDelivery: orderId,
+          status: "busy",
+        },
+        {
+          $set: { status: "available" },
+        }
+      );
+
+      return res.status(409).json({
+        success: false,
+        message: "This delivery request is no longer pending.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Delivery accepted successfully.",
+      order,
+    });
+  } catch (error) {
+    console.error("Accept courier delivery error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to accept delivery.",
+    });
+  }
+};
+export const rejectCourierDelivery = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const { orderId } = req.params;
+    const reason = String(req.body?.reason || "").trim();
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+    }
+
+    const courier = await Courier.findOne({ userId });
+
+    if (!courier) {
+      return res.status(404).json({
+        success: false,
+        message: "Courier profile not found.",
+      });
+    }
+
+    if (
+      courier.verificationStatus !== "verified" ||
+      courier.isActive !== true ||
+      courier.status === "suspended"
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Your courier account is not eligible.",
+      });
+    }
+
+    if (String(courier.activeDelivery) !== String(orderId)) {
+      return res.status(409).json({
+        success: false,
+        message: "This delivery is no longer reserved for you.",
+      });
+    }
+
+    // Release the courier's reservation first.
+    const releasedCourier = await Courier.findOneAndUpdate(
+      {
+        _id: courier._id,
+        activeDelivery: orderId,
+        status: "available",
+      },
+      {
+        $set: {
+          activeDelivery: null,
+          status: "available",
+        },
+      },
+      { new: true }
+    );
+
+    if (!releasedCourier) {
+      return res.status(409).json({
+        success: false,
+        message: "Unable to release this delivery reservation.",
+      });
+    }
+
+    // Reject the pending assignment and detach the courier.
+    const order = await Order.findOneAndUpdate(
+      {
+        _id: orderId,
+        status: "Ready for Pickup",
+        "shipping.courier": courier._id,
+        "shipping.assignmentStatus": "pending",
+      },
+      {
+        $set: {
+          "shipping.assignmentStatus": "rejected",
+          "shipping.rejectedAt": new Date(),
+          "shipping.rejectionReason": reason,
+          "shipping.courier": null,
+          "shipping.courierName": "",
+        },
+      },
+      { new: true }
+    );
+
+    if (!order) {
+      // Restore the reservation if rejection did not complete.
+      await Courier.updateOne(
+        {
+          _id: courier._id,
+          activeDelivery: null,
+          status: "available",
+        },
+        {
+          $set: {
+            activeDelivery: orderId,
+            status: "available",
+          },
+        }
+      );
+
+      return res.status(409).json({
+        success: false,
+        message: "This delivery request is no longer pending.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Delivery request rejected successfully.",
+      order,
+    });
+  } catch (error) {
+    console.error("Reject courier delivery error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to reject delivery.",
+    });
+  }
+};
 /* =========================================================
    UPDATE MY DELIVERY STATUS
    PUT /api/order/courier/my-deliveries/:orderId/status

@@ -26,6 +26,8 @@ import {
   completeRefund,
   getMyCourierDeliveries,
   updateMyCourierDeliveryStatus,
+  acceptCourierDelivery,
+  rejectCourierDelivery,
 } from "../controllers/orderController.js";
 
 import {
@@ -62,7 +64,19 @@ router.get(
   authorizeCourier,
   getMyCourierDeliveries
 );
+router.put(
+  "/courier/my-deliveries/:orderId/accept",
+  authMiddleware,
+  authorizeCourier,
+  acceptCourierDelivery
+);
 
+router.put(
+  "/courier/my-deliveries/:orderId/reject",
+  authMiddleware,
+  authorizeCourier,
+  rejectCourierDelivery
+);
 router.put(
   "/courier/my-deliveries/:orderId/status",
   authMiddleware,
