@@ -3345,7 +3345,11 @@ try {
 
 
 
+
 export const assignCourier = async (req, res) => {
+  let reservedCourierId = null;
+  let reservedOrderId = null;
+
   try {
     /* =====================================================
        1. ADMIN CHECK
@@ -3414,6 +3418,7 @@ export const assignCourier = async (req, res) => {
     console.log("Order:", {
       orderNumber: order.orderNumber,
       status: order.status,
+      assignmentStatus: order.shipping?.assignmentStatus,
     });
 
     /* =====================================================
@@ -3428,12 +3433,23 @@ export const assignCourier = async (req, res) => {
       });
     }
 
+    // Do not overwrite an existing pending or accepted assignment.
+    if (
+      order.shipping?.courier &&
+      order.shipping?.assignmentStatus !== "rejected"
+    ) {
+      return res.status(409).json({
+        success: false,
+        code: "ORDER_ALREADY_ASSIGNED",
+        message: "This order already has a pending or accepted courier assignment.",
+      });
+    }
+
     /* =====================================================
        6. FIND COURIER
 
-       IMPORTANT:
-       fcmTokens has select: false in the schema.
-       Explicitly select it to send push notifications.
+       fcmTokens has select: false.
+       Explicitly select it for push notifications.
     ===================================================== */
 
     const courier = await Courier.findById(courierId)
@@ -3479,6 +3495,14 @@ export const assignCourier = async (req, res) => {
         success: false,
         code: "COURIER_NOT_AVAILABLE",
         message: `Courier is currently ${courier.status}. Only available couriers can be assigned.`,
+      });
+    }
+
+    if (courier.activeDelivery) {
+      return res.status(409).json({
+        success: false,
+        code: "COURIER_HAS_ACTIVE_DELIVERY",
+        message: "Courier already has an assigned delivery.",
       });
     }
 
@@ -3542,121 +3566,138 @@ export const assignCourier = async (req, res) => {
       )}`;
 
     /* =====================================================
-       10. ENSURE SHIPPING OBJECT
+       10. RESERVE COURIER DELIVERY SLOT
+
+       Courier remains AVAILABLE until acceptance.
+
+       activeDelivery prevents another pending assignment
+       from being reserved for the same courier.
     ===================================================== */
 
-    if (!order.shipping) {
-      order.shipping = {};
-    }
+    const now = new Date();
 
-    /* =====================================================
-       11. PREPARE ORDER ASSIGNMENT
-    ===================================================== */
-
-    order.shipping.courier = courier._id;
-    order.shipping.courierName = courier.name;
-    order.shipping.trackingNumber = trackingNumber;
-    order.shipping.trackingUrl = trackingUrl;
-    order.shipping.assignedAt = new Date();
-
-    if (estimatedDate) {
-      order.shipping.estimatedDelivery = estimatedDate;
-    }
-
-    order.status = "Shipped";
-
-    /* =====================================================
-       12. STATUS HISTORY
-    ===================================================== */
-
-    if (!Array.isArray(order.statusHistory)) {
-      order.statusHistory = [];
-    }
-
-    order.statusHistory.push({
-      status: "Shipped",
-      date: new Date(),
-      updatedBy: req.user._id,
-      changedBy: req.user._id,
-      remark: `Courier assigned: ${courier.name}. Tracking: ${trackingNumber}`,
-    });
-
-    /* =====================================================
-       13. ATOMIC ORDER UPDATE
-
-       Prevents duplicate assignment when concurrent
-       requests try to update the same order.
-    ===================================================== */
-
-    const updatedOrder = await Order.findOneAndUpdate(
+    const reservedCourier = await Courier.findOneAndUpdate(
       {
-        _id: order._id,
-        status: "Ready for Pickup",
+        _id: courier._id,
+        status: "available",
+        isActive: true,
+        verificationStatus: "verified",
+        activeDelivery: null,
       },
       {
         $set: {
-          status: "Shipped",
-          "shipping.courier": courier._id,
-          "shipping.courierName": courier.name,
-          "shipping.trackingNumber": trackingNumber,
-          "shipping.trackingUrl": trackingUrl,
-          "shipping.assignedAt": new Date(),
-
-          ...(estimatedDate
-            ? {
-                "shipping.estimatedDelivery": estimatedDate,
-              }
-            : {}),
-        },
-
-        $push: {
-          statusHistory: {
-            status: "Shipped",
-            date: new Date(),
-            updatedBy: req.user._id,
-            changedBy: req.user._id,
-            remark: `Courier assigned: ${courier.name}. Tracking: ${trackingNumber}`,
-          },
+          activeDelivery: order._id,
         },
       },
       {
         new: true,
-        runValidators: true,
       }
-    );
+    ).select("+fcmTokens");
 
-    console.log("ORDER UPDATE RESULT:", {
-      orderId: String(order._id),
-      updated: Boolean(updatedOrder),
-      status: updatedOrder?.status || null,
-    });
-
-    if (!updatedOrder) {
+    if (!reservedCourier) {
       return res.status(409).json({
         success: false,
-        code: "ORDER_STATUS_CHANGED",
-        message:
-          "This order was updated by another request. Refresh the order and try again.",
+        code: "COURIER_NO_LONGER_AVAILABLE",
+        message: "Courier already has another assigned delivery. Refresh and try again.",
       });
     }
 
-    // Use the fresh database document.
-    order.status = updatedOrder.status;
-    order.shipping = updatedOrder.shipping;
-    order.statusHistory = updatedOrder.statusHistory;
+    reservedCourierId = reservedCourier._id;
+    reservedOrderId = order._id;
 
     /* =====================================================
-       14. MAKE COURIER BUSY
+       11. ATOMIC ORDER ASSIGNMENT
+
+       Order remains Ready for Pickup.
+       Assignment becomes PENDING.
     ===================================================== */
 
-    courier.status = "busy";
-    courier.isLocationSharing = false;
-    courier.locationUpdatedAt = null;
+    let updatedOrder;
 
-    await courier.save();
+    try {
+      updatedOrder = await Order.findOneAndUpdate(
+        {
+          _id: order._id,
+          status: "Ready for Pickup",
+
+          $and: [
+            {
+              $or: [
+                { "shipping.courier": null },
+                { "shipping.courier": { $exists: false } },
+              ],
+            },
+            {
+              $or: [
+                { "shipping.assignmentStatus": null },
+                { "shipping.assignmentStatus": { $exists: false } },
+                { "shipping.assignmentStatus": "rejected" },
+              ],
+            },
+          ],
+        },
+        {
+          $set: {
+            "shipping.courier": reservedCourier._id,
+            "shipping.courierName": reservedCourier.name,
+            "shipping.trackingNumber": trackingNumber,
+            "shipping.trackingUrl": trackingUrl,
+            "shipping.assignedAt": now,
+
+            "shipping.assignmentStatus": "pending",
+            "shipping.acceptedAt": null,
+            "shipping.rejectedAt": null,
+            "shipping.rejectionReason": "",
+
+            ...(estimatedDate
+              ? {
+                  "shipping.estimatedDelivery": estimatedDate,
+                }
+              : {}),
+          },
+        },
+        {
+          new: true,
+          runValidators: true,
+        }
+      );
+    } catch (orderUpdateError) {
+      throw orderUpdateError;
+    }
+
+    if (!updatedOrder) {
+      await Courier.updateOne(
+        {
+          _id: reservedCourier._id,
+          activeDelivery: order._id,
+        },
+        {
+          $set: {
+            activeDelivery: null,
+          },
+        }
+      );
+
+      reservedCourierId = null;
+      reservedOrderId = null;
+
+      return res.status(409).json({
+        success: false,
+        code: "ORDER_STATUS_CHANGED",
+        message: "This order was updated by another request. Refresh the order and try again.",
+      });
+    }
+
+    console.log("ORDER ASSIGNMENT CREATED:", {
+      orderId: String(updatedOrder._id),
+      orderNumber: updatedOrder.orderNumber,
+      courierId: String(reservedCourier._id),
+      orderStatus: updatedOrder.status,
+      assignmentStatus: updatedOrder.shipping.assignmentStatus,
+    });
 
     /* =====================================================
-       15. SEND ANDROID PUSH NOTIFICATION TO COURIER
+       12. SEND ANDROID PUSH NOTIFICATION
 
        Notification failure must never fail assignment.
     ===================================================== */
@@ -3664,7 +3705,7 @@ export const assignCourier = async (req, res) => {
     try {
       const tokens = [
         ...new Set(
-          (courier.fcmTokens || [])
+          (reservedCourier.fcmTokens || [])
             .filter(
               (item) =>
                 item?.token &&
@@ -3675,8 +3716,8 @@ export const assignCourier = async (req, res) => {
       ];
 
       console.log("COURIER FCM TOKEN CHECK:", {
-        courierId: String(courier._id),
-        savedTokenCount: (courier.fcmTokens || []).length,
+        courierId: String(reservedCourier._id),
+        savedTokenCount: (reservedCourier.fcmTokens || []).length,
         androidTokenCount: tokens.length,
       });
 
@@ -3686,14 +3727,15 @@ export const assignCourier = async (req, res) => {
             tokens,
 
             notification: {
-              title: "New Delivery Assigned! 🚚",
-              body: `Order ${order.orderNumber} has been assigned to you. Open the app to view details.`,
+              title: "New Delivery Request! 🚚",
+              body: `Order ${updatedOrder.orderNumber} is waiting for your acceptance.`,
             },
 
             data: {
               type: "ORDER_ASSIGNED",
-              orderId: String(order._id),
-              orderNumber: String(order.orderNumber || ""),
+              orderId: String(updatedOrder._id),
+              orderNumber: String(updatedOrder.orderNumber || ""),
+              assignmentStatus: "pending",
               screen: "order-details",
             },
 
@@ -3701,16 +3743,14 @@ export const assignCourier = async (req, res) => {
               priority: "high",
 
               notification: {
-                channelId: "order_assignments",
-                sound: "new_order",
-                defaultVibrateTimings: true,
+                channelId: "order_assignments_v3",
               },
             },
           });
 
         console.log("COURIER PUSH NOTIFICATION RESULT:", {
-          courierId: String(courier._id),
-          orderNumber: order.orderNumber,
+          courierId: String(reservedCourier._id),
+          orderNumber: updatedOrder.orderNumber,
           successCount: response.successCount,
           failureCount: response.failureCount,
         });
@@ -3718,10 +3758,10 @@ export const assignCourier = async (req, res) => {
         response.responses.forEach((result, index) => {
           if (!result.success) {
             console.error("COURIER FCM TOKEN SEND FAILED:", {
-              courierId: String(courier._id),
+              courierId: String(reservedCourier._id),
               tokenIndex: index,
               code: result.error?.code || "unknown",
-              message: result.error?.message || "Unknown FCM error",
+              message: result.error?.message || "Unknown error",
             });
           }
         });
@@ -3749,7 +3789,7 @@ export const assignCourier = async (req, res) => {
         if (invalidTokens.length > 0) {
           await Courier.updateOne(
             {
-              _id: courier._id,
+              _id: reservedCourier._id,
             },
             {
               $pull: {
@@ -3770,7 +3810,7 @@ export const assignCourier = async (req, res) => {
       } else {
         console.log(
           "No Android FCM tokens registered for courier:",
-          String(courier._id)
+          String(reservedCourier._id)
         );
       }
     } catch (pushError) {
@@ -3781,61 +3821,70 @@ export const assignCourier = async (req, res) => {
     }
 
     /* =====================================================
-       16. EXISTING CUSTOMER NOTIFICATION
-
-       Preserve the existing customer notification.
-    ===================================================== */
-
-    try {
-      await createOrderNotification({
-        userId: order.userId,
-        orderId: order._id,
-        title: "Order Shipped 🚚",
-        message: `Your order ${order.orderNumber} has been shipped.`,
-        link: `/orders/${order._id}`,
-      });
-    } catch (notificationError) {
-      console.error(
-        "Customer courier assignment notification failed:",
-        notificationError?.message || notificationError
-      );
-    }
-
-    /* =====================================================
-       17. SUCCESS RESPONSE
+       13. SUCCESS RESPONSE
     ===================================================== */
 
     return res.status(200).json({
       success: true,
-      message: "Courier assigned successfully",
+      message: "Delivery assignment sent to courier. Waiting for acceptance.",
 
       trackingNumber,
       trackingUrl,
 
+      assignmentStatus: updatedOrder.shipping.assignmentStatus,
+
       courier: {
-        _id: courier._id,
-        name: courier.name,
-        phone: courier.phone,
-        photo: courier.photo,
-        vehicleType: courier.vehicleType,
-        vehicleNumber: courier.vehicleNumber,
-        serviceAreas: courier.serviceAreas,
+        _id: reservedCourier._id,
+        name: reservedCourier.name,
+        phone: reservedCourier.phone,
+        photo: reservedCourier.photo,
+        vehicleType: reservedCourier.vehicleType,
+        vehicleNumber: reservedCourier.vehicleNumber,
+        serviceAreas: reservedCourier.serviceAreas,
         estimatedDeliveryMinutes:
-          courier.estimatedDeliveryMinutes,
-        status: courier.status,
-        verificationStatus: courier.verificationStatus,
-        isActive: courier.isActive,
+          reservedCourier.estimatedDeliveryMinutes,
+        status: reservedCourier.status,
+        verificationStatus: reservedCourier.verificationStatus,
+        isActive: reservedCourier.isActive,
       },
 
       order: {
-        _id: order._id,
-        orderNumber: order.orderNumber,
-        status: order.status,
-        shipping: order.shipping,
+        _id: updatedOrder._id,
+        orderNumber: updatedOrder.orderNumber,
+        status: updatedOrder.status,
+        shipping: updatedOrder.shipping,
       },
     });
+
   } catch (error) {
     console.error("ASSIGN COURIER ERROR:", error);
+
+    /* =====================================================
+       14. RELEASE COURIER RESERVATION ON FAILURE
+
+       Only release if this request still owns the slot.
+    ===================================================== */
+
+    if (reservedCourierId && reservedOrderId) {
+      try {
+        await Courier.updateOne(
+          {
+            _id: reservedCourierId,
+            activeDelivery: reservedOrderId,
+          },
+          {
+            $set: {
+              activeDelivery: null,
+            },
+          }
+        );
+      } catch (releaseError) {
+        console.error(
+          "COURIER RESERVATION RELEASE FAILED:",
+          releaseError
+        );
+      }
+    }
 
     return res.status(500).json({
       success: false,
@@ -5338,6 +5387,7 @@ const orders = await Order.find({
 
 
 
+
 export const updateMyCourierDeliveryStatus = async (req, res) => {
   try {
     const userId = req.user?._id;
@@ -5415,7 +5465,18 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
-    // 7. Validate next status
+    // 7. Require courier acceptance before delivery progression
+    if (order.shipping?.assignmentStatus !== "accepted") {
+      return res.status(409).json({
+        success: false,
+        code: "ASSIGNMENT_NOT_ACCEPTED",
+        message:
+          "You must accept this delivery assignment before updating its status.",
+        assignmentStatus: order.shipping?.assignmentStatus || null,
+      });
+    }
+
+    // 8. Validate next status
     const currentStatus = order.status;
     const expectedNextStatus = allowedTransitions[currentStatus];
 
@@ -5428,7 +5489,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
-    // Delivery OTP is mandatory only for the final Out for Delivery -> Delivered transition.
+    // 9. Delivery OTP is mandatory only for final delivery
     if (status === "Delivered") {
       const suppliedOtp = String(deliveryOtp || "").trim();
 
@@ -5444,35 +5505,54 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
         return res.status(409).json({
           success: false,
           code: "DELIVERY_OTP_NOT_GENERATED",
-          message: "Delivery OTP is not available. Ask the customer to refresh the order screen.",
+          message:
+            "Delivery OTP is not available. Ask the customer to refresh the order screen.",
         });
       }
 
-      if (new Date(order.deliveryOtp.expiresAt).getTime() <= Date.now()) {
+      if (
+        new Date(order.deliveryOtp.expiresAt).getTime() <= Date.now()
+      ) {
         await regenerateDeliveryOtp(order);
+
         return res.status(400).json({
           success: false,
           code: "DELIVERY_OTP_EXPIRED",
-          message: "This OTP has expired. Ask the customer to use the latest OTP.",
+          message:
+            "This OTP has expired. Ask the customer to use the latest OTP.",
         });
       }
 
-      if (Number(order.deliveryOtp.attempts || 0) >= DELIVERY_OTP_MAX_ATTEMPTS) {
+      if (
+        Number(order.deliveryOtp.attempts || 0) >=
+        DELIVERY_OTP_MAX_ATTEMPTS
+      ) {
         return res.status(429).json({
           success: false,
           code: "DELIVERY_OTP_ATTEMPTS_EXCEEDED",
-          message: "Too many incorrect attempts. Wait for the next OTP to be generated.",
+          message:
+            "Too many incorrect attempts. Wait for the next OTP to be generated.",
         });
       }
 
-      const expectedHash = Buffer.from(String(order.deliveryOtp.hash), "hex");
-      const suppliedHash = Buffer.from(hashDeliveryOtp(suppliedOtp), "hex");
+      const expectedHash = Buffer.from(
+        String(order.deliveryOtp.hash),
+        "hex"
+      );
+
+      const suppliedHash = Buffer.from(
+        hashDeliveryOtp(suppliedOtp),
+        "hex"
+      );
+
       const validOtp =
         expectedHash.length === suppliedHash.length &&
         crypto.timingSafeEqual(expectedHash, suppliedHash);
 
       if (!validOtp) {
-        order.deliveryOtp.attempts = Number(order.deliveryOtp.attempts || 0) + 1;
+        order.deliveryOtp.attempts =
+          Number(order.deliveryOtp.attempts || 0) + 1;
+
         await order.save();
 
         return res.status(400).json({
@@ -5480,7 +5560,8 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
           code: "INVALID_DELIVERY_OTP",
           attemptsRemaining: Math.max(
             0,
-            DELIVERY_OTP_MAX_ATTEMPTS - Number(order.deliveryOtp.attempts || 0)
+            DELIVERY_OTP_MAX_ATTEMPTS -
+              Number(order.deliveryOtp.attempts || 0)
           ),
           message: "Incorrect delivery OTP.",
         });
@@ -5489,7 +5570,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
 
     const now = new Date();
 
-    // 8. Prepare timestamps
+    // 10. Prepare timestamps
     const updateFields = {
       status,
     };
@@ -5503,16 +5584,31 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       updateFields["timeline.outForDeliveryAt"] = now;
 
       const generated = createDeliveryOtpPayload();
-      updateFields["deliveryOtp.hash"] = generated.fields["deliveryOtp.hash"];
-      updateFields["deliveryOtp.encryptedValue"] = generated.fields["deliveryOtp.encryptedValue"];
-      updateFields["deliveryOtp.iv"] = generated.fields["deliveryOtp.iv"];
-      updateFields["deliveryOtp.authTag"] = generated.fields["deliveryOtp.authTag"];
-      updateFields["deliveryOtp.expiresAt"] = generated.fields["deliveryOtp.expiresAt"];
-      updateFields["deliveryOtp.sentAt"] = generated.fields["deliveryOtp.sentAt"];
+
+      updateFields["deliveryOtp.hash"] =
+        generated.fields["deliveryOtp.hash"];
+
+      updateFields["deliveryOtp.encryptedValue"] =
+        generated.fields["deliveryOtp.encryptedValue"];
+
+      updateFields["deliveryOtp.iv"] =
+        generated.fields["deliveryOtp.iv"];
+
+      updateFields["deliveryOtp.authTag"] =
+        generated.fields["deliveryOtp.authTag"];
+
+      updateFields["deliveryOtp.expiresAt"] =
+        generated.fields["deliveryOtp.expiresAt"];
+
+      updateFields["deliveryOtp.sentAt"] =
+        generated.fields["deliveryOtp.sentAt"];
+
       updateFields["deliveryOtp.verifiedAt"] = null;
       updateFields["deliveryOtp.attempts"] = 0;
       updateFields["deliveryOtp.isVerified"] = false;
-      updateFields["deliveryOtp.generation"] = Number(order.deliveryOtp?.generation || 0) + 1;
+
+      updateFields["deliveryOtp.generation"] =
+        Number(order.deliveryOtp?.generation || 0) + 1;
     }
 
     if (status === "Delivered") {
@@ -5523,35 +5619,34 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       updateFields["timeline.deliveredAt"] = now;
     }
 
-    // 9. Safely prepare remark
+    // 11. Prepare remark
     const safeRemark = String(remark ?? "").trim();
 
-    // 10. Atomic order update
-    // This prevents duplicate or concurrent status transitions.
-
-const updatedOrder = await Order.findOneAndUpdate(
-  {
-    _id: orderId,
-    "shipping.courier": courier._id,
-    status: currentStatus,
-  },
-  {
-    $set: updateFields,
-    $push: {
-      statusHistory: {
-        status,
-        date: now,
-        updatedBy: userId,
-        remark: safeRemark,
+    // 12. Atomic order update
+    // Also verify assignment is still accepted.
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: orderId,
+        "shipping.courier": courier._id,
+        "shipping.assignmentStatus": "accepted",
+        status: currentStatus,
       },
-    },
-  },
-  {
-    new: true,
-    runValidators: true,
-  }
-);
-
+      {
+        $set: updateFields,
+        $push: {
+          statusHistory: {
+            status,
+            date: now,
+            updatedBy: userId,
+            remark: safeRemark,
+          },
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+      }
+    );
 
     if (!updatedOrder) {
       return res.status(409).json({
@@ -5561,11 +5656,12 @@ const updatedOrder = await Order.findOneAndUpdate(
       });
     }
 
-    // 11. Automatically update courier availability after delivery
+    // 13. Automatically update courier availability after delivery
     if (status === "Delivered") {
       try {
         const remainingActiveDelivery = await Order.exists({
           "shipping.courier": courier._id,
+          "shipping.assignmentStatus": "accepted",
           status: {
             $in: [
               "Ready for Pickup",
@@ -5583,6 +5679,7 @@ const updatedOrder = await Order.findOneAndUpdate(
               isActive: true,
               verificationStatus: "verified",
               status: "busy",
+              activeDelivery: order._id,
             },
             {
               $set: {
@@ -5594,7 +5691,7 @@ const updatedOrder = await Order.findOneAndUpdate(
         }
       } catch (availabilityError) {
         // Delivery is already saved.
-        // Do not report the successful delivery as failed.
+        // Do not report successful delivery as failed.
         console.error(
           "Courier availability update error:",
           availabilityError
@@ -5602,14 +5699,16 @@ const updatedOrder = await Order.findOneAndUpdate(
       }
     }
 
-    // 12. Seller wallet settlement is intentionally separate.
+    // 14. Seller wallet settlement remains separate.
     // COD collection/payment verification must be implemented first.
 
-    // 13. Success response
+    // 15. Success response
     return res.status(200).json({
       success: true,
       message: `Delivery status updated to ${status}.`,
-      order: removePrivateDeliveryOtpFields(updatedOrder.toObject()),
+      order: removePrivateDeliveryOtpFields(
+        updatedOrder.toObject()
+      ),
     });
 
   } catch (error) {

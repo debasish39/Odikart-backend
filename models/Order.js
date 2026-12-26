@@ -912,7 +912,29 @@ marketplace: {
         type: Date,
         default: null,
       },
+      // Courier acceptance workflow
+      assignmentStatus: {
+        type: String,
+        enum: ["pending", "accepted", "rejected", null],
+        default: null,
+        index: true,
+      },
 
+      acceptedAt: {
+        type: Date,
+        default: null,
+      },
+
+      rejectedAt: {
+        type: Date,
+        default: null,
+      },
+
+      rejectionReason: {
+        type: String,
+        default: "",
+        trim: true,
+      },
       // Expected delivery date supplied by the company or admin.
       estimatedDelivery: {
         type: Date,
