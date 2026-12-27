@@ -3498,12 +3498,58 @@ export const assignCourier = async (req, res) => {
       });
     }
 
+    /*
+     * Validate the activeDelivery reference against the actual order.
+     * A completed/deleted/mismatched order must not permanently block
+     * this courier from receiving another assignment.
+     */
     if (courier.activeDelivery) {
-      return res.status(409).json({
-        success: false,
-        code: "COURIER_HAS_ACTIVE_DELIVERY",
-        message: "Courier already has an assigned delivery.",
-      });
+      const reservedOrder = await Order.findOne({
+        _id: courier.activeDelivery,
+        "shipping.courier": courier._id,
+      })
+        .select("_id status shipping.assignmentStatus")
+        .lean();
+
+      const hasRealActiveAssignment = Boolean(
+        reservedOrder &&
+        (
+          (
+            reservedOrder.status === "Ready for Pickup" &&
+            reservedOrder.shipping?.assignmentStatus === "pending"
+          ) ||
+          (
+            ACTIVE_COURIER_STATUSES.includes(reservedOrder.status) &&
+            reservedOrder.shipping?.assignmentStatus === "accepted"
+          )
+        )
+      );
+
+      if (hasRealActiveAssignment) {
+        return res.status(409).json({
+          success: false,
+          code: "COURIER_HAS_ACTIVE_DELIVERY",
+          message: "Courier already has an assigned delivery.",
+          activeOrderId: reservedOrder._id,
+          activeOrderStatus: reservedOrder.status,
+          assignmentStatus: reservedOrder.shipping.assignmentStatus,
+        });
+      }
+
+      // Clear only the exact stale reference we just checked.
+      // The filter prevents clearing a newer reservation created concurrently.
+      await Courier.updateOne(
+        {
+          _id: courier._id,
+          status: "available",
+          activeDelivery: courier.activeDelivery,
+        },
+        {
+          $set: { activeDelivery: null },
+        }
+      );
+
+      courier.activeDelivery = null;
     }
 
     /* =====================================================
@@ -5912,7 +5958,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
               _id: courier._id,
               isActive: true,
               verificationStatus: "verified",
-              status: "busy",
+              status: { $in: ["busy", "available"] },
               activeDelivery: order._id,
             },
             {

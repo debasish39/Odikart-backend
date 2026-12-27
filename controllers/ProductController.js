@@ -4904,6 +4904,18 @@ export const submitProduct = async (
 /* =====================================
    ADD PRODUCT REVIEW
 ===================================== */
+
+/* =====================================
+   ADD PRODUCT REVIEW
+   Review allowed only after return period
+===================================== */
+
+
+/* =====================================
+   ADD PRODUCT REVIEW
+   Review allowed after delivery
+===================================== */
+
 export const addReview = async (req, res) => {
   try {
     /* =====================================
@@ -4925,22 +4937,18 @@ export const addReview = async (req, res) => {
 
     const productId = req.params.id;
 
-    /* =====================================
-       BODY
-    ===================================== */
-
-    const { rating, comment } = req.body;
-
-    /* =====================================
-       VALIDATE PRODUCT ID
-    ===================================== */
-
     if (!isValidObjectId(productId)) {
       return res.status(400).json({
         success: false,
         message: "Invalid product ID",
       });
     }
+
+    /* =====================================
+       BODY
+    ===================================== */
+
+    const { rating, comment } = req.body;
 
     /* =====================================
        FIND PRODUCT
@@ -4984,113 +4992,24 @@ export const addReview = async (req, res) => {
     }
 
     /* =====================================
-       CHECK RETURN REQUEST
-       
-       Once a customer requests a return,
-       the review feature stays permanently
-       disabled for this product purchase.
+       CHECK DELIVERED ORDER
+
+       Customer can review immediately
+       after successful delivery.
+
+       No return-period restriction.
     ===================================== */
 
-    const hasRequestedReturn = customerOrders.some((order) => {
-      const returnRequested =
-        order.returnDetails?.requested === true;
-
-      const returnStatuses = [
-        "Return Requested",
-        "Return Approved",
-        "Return Pickup Scheduled",
-        "Return Picked Up",
-        "Received by Admin",
-        "Inspection",
-        "Return Rejected",
-        "Returned",
-        "Refund Processing",
-        "Refund Completed",
-      ];
-
-      return (
-        returnRequested ||
-        returnStatuses.includes(order.status)
-      );
-    });
-
-    if (hasRequestedReturn) {
-      return res.status(403).json({
-        success: false,
-        message:
-          "Reviews are unavailable because a return has been requested for this product.",
-        reviewEligible: false,
-        reason: "RETURN_REQUESTED",
-      });
-    }
-
-    /* =====================================
-       FIND DELIVERED ORDER
-    ===================================== */
-
-    const deliveredOrders = customerOrders.filter(
+    const deliveredOrder = customerOrders.find(
       (order) => order.status === "Delivered"
     );
 
-    if (!deliveredOrders.length) {
+    if (!deliveredOrder) {
       return res.status(403).json({
         success: false,
         message: "You can review this product only after delivery.",
         reviewEligible: false,
         reason: "NOT_DELIVERED",
-      });
-    }
-
-    /* =====================================
-       CHECK RETURN PERIOD
-
-       Product shipping.returnDays is used.
-       Default: 7 days if not configured.
-    ===================================== */
-
-    const now = new Date();
-
-    const eligibleOrder = deliveredOrders.find((order) => {
-      const deliveredAt =
-        order.deliveredAt ||
-        order.shipping?.deliveredAt ||
-        order.timeline?.deliveredAt;
-
-      if (!deliveredAt) {
-        return false;
-      }
-
-      const deliveryDate = new Date(deliveredAt);
-
-      if (Number.isNaN(deliveryDate.getTime())) {
-        return false;
-      }
-
-      const configuredReturnDays = Number(
-        product.shipping?.returnDays ?? 7
-      );
-
-      const returnDays =
-        Number.isFinite(configuredReturnDays) &&
-        configuredReturnDays >= 0
-          ? configuredReturnDays
-          : 7;
-
-      const returnPeriodEndsAt = new Date(
-        deliveryDate.getTime() +
-          returnDays * 24 * 60 * 60 * 1000
-      );
-
-      return now >= returnPeriodEndsAt;
-    });
-
-    if (!eligibleOrder) {
-      return res.status(403).json({
-        success: false,
-        message:
-          "You can review this product after the return period has been completed.",
-        reviewEligible: false,
-        reason: "RETURN_PERIOD_ACTIVE",
       });
     }
 
