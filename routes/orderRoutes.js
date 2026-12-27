@@ -6,6 +6,7 @@ import {
   getUserOrders,
   getSingleOrder,
   updateOrderStatus,
+  rollbackOrderStatus,
   trackOrder,
   cancelOrder,
   assignCourier,
@@ -126,6 +127,13 @@ router.get(
   authMiddleware,
   authorizeRoles("admin"),
   getOrders
+);
+
+router.put(
+  "/order/status/:orderId/rollback",
+  authMiddleware,
+  authorizeRoles("admin"),
+  rollbackOrderStatus
 );
 
 router.put(

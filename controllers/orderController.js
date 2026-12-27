@@ -1,5 +1,3 @@
-
-
 import mongoose from "mongoose";
 import crypto from "crypto";
 
@@ -22,6 +20,7 @@ import { createOrderNotification } from "../utils/notificationService.js";
 import { notifyAdminsSafely } from "../utils/adminNotificationService.js";
 import { calculateOrderFinancials } from "../utils/financialCalculationService.js";
 import { firebaseMessaging } from "../config/firebaseAdmin.js";
+import { createCourierEarning } from "../utils/earningService.js";
 /* =========================================================
    CUSTOM ORDER VALIDATION ERROR
 ========================================================= */
@@ -80,6 +79,55 @@ const ORDER_FLOW = {
 };
 
 const CANCELLABLE_STATUSES = ["Pending Payment", "Confirmed", "Processing"];
+
+/* =========================================================
+   DELIVERY DISTANCE
+   Haversine straight-line distance between the saved pickup
+   warehouse and customer delivery coordinates (kilometres).
+========================================================= */
+const calculateDeliveryDistanceKm = (pickup, delivery) => {
+  const pickupLatitude = Number(pickup?.latitude);
+  const pickupLongitude = Number(pickup?.longitude);
+  const deliveryLatitude = Number(delivery?.latitude);
+  const deliveryLongitude = Number(delivery?.longitude);
+
+  const coordinates = [
+    pickupLatitude,
+    pickupLongitude,
+    deliveryLatitude,
+    deliveryLongitude,
+  ];
+
+  if (
+    !coordinates.every(Number.isFinite) ||
+    pickupLatitude < -90 || pickupLatitude > 90 ||
+    deliveryLatitude < -90 || deliveryLatitude > 90 ||
+    pickupLongitude < -180 || pickupLongitude > 180 ||
+    deliveryLongitude < -180 || deliveryLongitude > 180 ||
+    (pickupLatitude === 0 && pickupLongitude === 0) ||
+    (deliveryLatitude === 0 && deliveryLongitude === 0)
+  ) {
+    throw new Error("Valid pickup and delivery coordinates are required to calculate courier distance.");
+  }
+
+  const toRadians = (degrees) => (degrees * Math.PI) / 180;
+  const earthRadiusKm = 6371;
+  const latitudeDifference = toRadians(deliveryLatitude - pickupLatitude);
+  const longitudeDifference = toRadians(deliveryLongitude - pickupLongitude);
+
+  const a =
+    Math.sin(latitudeDifference / 2) ** 2 +
+    Math.cos(toRadians(pickupLatitude)) *
+      Math.cos(toRadians(deliveryLatitude)) *
+      Math.sin(longitudeDifference / 2) ** 2;
+
+  const safeA = Math.min(1, Math.max(0, a));
+  const distance =
+    2 * earthRadiusKm *
+    Math.atan2(Math.sqrt(safeA), Math.sqrt(1 - safeA));
+
+  return Math.round((distance + Number.EPSILON) * 100) / 100;
+};
 
 const COMMISSION_RATE = 10;
 
@@ -2945,6 +2993,40 @@ ${TRACK_ORDER_URL}
    UPDATE ORDER STATUS
 ========================================================= */
 
+/* =====================================================
+   ADMIN STATUS CORRECTION / ROLLBACK
+   Records the correction but does not reverse payment,
+   courier, inventory, refund, or delivery side effects.
+===================================================== */
+export const rollbackOrderStatus = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const { status, reason } = req.body || {};
+    if (!mongoose.Types.ObjectId.isValid(orderId)) return res.status(400).json({ success: false, message: "Invalid order ID" });
+    if (!status || !String(reason || "").trim()) return res.status(400).json({ success: false, message: "Target status and correction reason are required" });
+    const order = await Order.findById(orderId);
+    if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+    if (status === order.status) return res.status(400).json({ success: false, message: "Order is already in that status" });
+    const history = Array.isArray(order.statusHistory) ? order.statusHistory : [];
+    if (!history.some((entry) => String(entry.status || "") === String(status))) {
+      return res.status(400).json({ success: false, message: "You can only restore a status recorded earlier in this order's history" });
+    }
+    const previousStatus = order.status;
+    order.status = status;
+    appendStatusHistory(order, status, req.user._id, `ADMIN CORRECTION: ${previousStatus} → ${status}. Reason: ${String(reason).trim()}`);
+    await order.save();
+    return res.status(200).json({
+      success: true,
+      message: `Order status corrected from ${previousStatus} to ${status}`,
+      order,
+      warning: "Status history was updated. Payment, courier, inventory, refund, and delivery side effects were not automatically reversed.",
+    });
+  } catch (error) {
+    console.error("Admin order status rollback error:", error);
+    return res.status(500).json({ success: false, message: "Unable to correct order status" });
+  }
+};
+
 export const updateOrderStatus = async (req, res) => {
   try {
     const { orderId } = req.params;
@@ -3622,22 +3704,47 @@ export const assignCourier = async (req, res) => {
     const deliveryLocation = deliveryAddress.location || {};
     const deliveryLatitude = Number(deliveryLocation.latitude);
     const deliveryLongitude = Number(deliveryLocation.longitude);
+    // Support both the detailed address fields saved by current checkout
+    // and the alternate/older field names used by some saved addresses.
     const deliveryAddressText = [
+      deliveryDetails.houseNumber,
+      deliveryDetails.buildingName,
+      deliveryDetails.floor,
+      deliveryDetails.street,
       deliveryDetails.addressLine1,
       deliveryDetails.addressLine2,
       deliveryDetails.area,
+      deliveryDetails.village,
+      deliveryDetails.postOffice,
+      deliveryDetails.block,
       deliveryDetails.landmark,
       deliveryDetails.city,
       deliveryDetails.district,
       deliveryDetails.state,
-      deliveryDetails.postalCode,
+      deliveryDetails.postalCode || deliveryDetails.pincode,
       deliveryDetails.country,
-    ].filter((value) => String(value || "").trim()).join(", ");
+    ]
+      .map((value) => String(value ?? "").trim())
+      .filter(Boolean)
+      .join(", ");
+
+    const deliveryCoordinatesProvided =
+      deliveryLocation.latitude !== null &&
+      deliveryLocation.latitude !== undefined &&
+      String(deliveryLocation.latitude).trim() !== "" &&
+      deliveryLocation.longitude !== null &&
+      deliveryLocation.longitude !== undefined &&
+      String(deliveryLocation.longitude).trim() !== "";
+
     const deliveryCoordinatesValid =
-      deliveryLocation.latitude !== null && deliveryLocation.latitude !== undefined &&
-      deliveryLocation.longitude !== null && deliveryLocation.longitude !== undefined &&
-      Number.isFinite(deliveryLatitude) && deliveryLatitude >= -90 && deliveryLatitude <= 90 &&
-      Number.isFinite(deliveryLongitude) && deliveryLongitude >= -180 && deliveryLongitude <= 180;
+      deliveryCoordinatesProvided &&
+      Number.isFinite(deliveryLatitude) &&
+      deliveryLatitude >= -90 &&
+      deliveryLatitude <= 90 &&
+      Number.isFinite(deliveryLongitude) &&
+      deliveryLongitude >= -180 &&
+      deliveryLongitude <= 180 &&
+      !(deliveryLatitude === 0 && deliveryLongitude === 0);
 
     if (!deliveryAddressText || !deliveryCoordinatesValid) {
       return res.status(409).json({
@@ -6120,6 +6227,16 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       }
     }
 
+    // Calculate distance on the server from the immutable order pickup snapshot
+    // and the customer's saved delivery coordinates. Never trust app input.
+    let verifiedDistanceKm = null;
+    if (status === "Delivered") {
+      verifiedDistanceKm = calculateDeliveryDistanceKm(
+        order.shipping?.pickupLocation,
+        order.deliveryAddress?.location
+      );
+    }
+
     const now = new Date();
 
     // 10. Prepare timestamps
@@ -6208,7 +6325,28 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       });
     }
 
-    // 13. Automatically update courier availability after delivery
+    // 13. Create the courier earning only after the OTP-backed Delivered
+    // status has been committed successfully. Earning failures must not roll
+    // back or misreport an already completed customer delivery.
+    let earningResult = null;
+    if (status === "Delivered") {
+      try {
+        earningResult = await createCourierEarning({
+          courierId: courier._id,
+          order: updatedOrder,
+          distanceKm: verifiedDistanceKm,
+          deliveredAt: now,
+        });
+      } catch (earningError) {
+        console.error("Courier earning creation error:", {
+          orderId: String(updatedOrder._id),
+          courierId: String(courier._id),
+          message: earningError?.message,
+        });
+      }
+    }
+
+    // 14. Automatically update courier availability after delivery
     if (status === "Delivered") {
       try {
         const remainingActiveDelivery = await Order.exists({
@@ -6251,13 +6389,29 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       }
     }
 
-    // 14. Seller wallet settlement remains separate.
+    // 15. Seller wallet settlement remains separate.
     // COD collection/payment verification must be implemented first.
 
-    // 15. Success response
+    // 16. Success response
     return res.status(200).json({
       success: true,
       message: `Delivery status updated to ${status}.`,
+      ...(status === "Delivered"
+        ? {
+            earning: earningResult
+              ? {
+                  created: earningResult.created,
+                  distanceKm: earningResult.earning?.distanceKm,
+                  total: earningResult.earning?.total,
+                  currency: earningResult.earning?.currency,
+                  payoutStatus: earningResult.earning?.payoutStatus,
+                }
+              : {
+                  created: false,
+                  pendingConfiguration: true,
+                },
+          }
+        : {}),
       order: removePrivateDeliveryOtpFields(
         updatedOrder.toObject()
       ),
