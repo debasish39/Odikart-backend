@@ -915,6 +915,12 @@ marketplace: {
           max: 180,
         },
 
+        mapUrl: {
+          type: String,
+          default: "",
+          trim: true,
+        },
+
         updatedBy: {
           type: mongoose.Schema.Types.ObjectId,
           ref: "User",

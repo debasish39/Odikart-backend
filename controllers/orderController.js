@@ -3358,6 +3358,7 @@ export const updateOrderPickupLocation = async (req, res) => {
       address,
       latitude,
       longitude,
+      mapUrl,
     } = req.body || {};
 
     // 1. Validate order ID
@@ -3440,6 +3441,7 @@ export const updateOrderPickupLocation = async (req, res) => {
           "shipping.pickupLocation.address": pickupAddress,
           "shipping.pickupLocation.latitude": validLatitude,
           "shipping.pickupLocation.longitude": validLongitude,
+          "shipping.pickupLocation.mapUrl": String(mapUrl || "").trim(),
           "shipping.pickupLocation.updatedBy": req.user._id,
           "shipping.pickupLocation.updatedAt": new Date(),
         },
@@ -3588,6 +3590,15 @@ export const assignCourier = async (req, res) => {
         success: false,
         code: "ORDER_NOT_READY_FOR_PICKUP",
         message: `Courier can be assigned only when order status is "Ready for Pickup". Current status: ${order.status}`,
+      });
+    }
+
+    const savedPickup = order.shipping?.pickupLocation;
+    if (!savedPickup?.name?.trim() || !savedPickup?.address?.trim()) {
+      return res.status(409).json({
+        success: false,
+        code: "PICKUP_LOCATION_REQUIRED",
+        message: "Save the warehouse pickup name and complete address before assigning a courier.",
       });
     }
 
@@ -3997,17 +4008,6 @@ export const assignCourier = async (req, res) => {
               orderNumber: String(updatedOrder.orderNumber || ""),
               assignmentStatus: "pending",
               screen: "order-details",
-              // FCM data values must be strings. Keep this compact;
-              // the courier app can also refresh the full order details.
-              pickupLocation: JSON.stringify({
-                name: updatedOrder.shipping?.pickupLocation?.name || "",
-                contactPerson: updatedOrder.shipping?.pickupLocation?.contactPerson || "",
-                phone: updatedOrder.shipping?.pickupLocation?.phone || "",
-                address: updatedOrder.shipping?.pickupLocation?.address || "",
-                latitude: updatedOrder.shipping?.pickupLocation?.latitude ?? null,
-                longitude: updatedOrder.shipping?.pickupLocation?.longitude ?? null,
-                mapUrl: updatedOrder.shipping?.pickupLocation?.mapUrl || "",
-              }),
             },
 
             android: {
@@ -4624,20 +4624,6 @@ export const getCourierDetails = async (req, res) => {
         order.shipping?.estimatedDelivery ||
         courier?.estimatedDeliveryMinutes ||
         null,
-
-      // Warehouse pickup details are returned to the courier/order
-      // details consumer, including the saved map link and coordinates.
-      pickupLocation: order.shipping?.pickupLocation
-        ? {
-            name: order.shipping.pickupLocation.name || "",
-            contactPerson: order.shipping.pickupLocation.contactPerson || "",
-            phone: order.shipping.pickupLocation.phone || "",
-            address: order.shipping.pickupLocation.address || "",
-            latitude: order.shipping.pickupLocation.latitude ?? null,
-            longitude: order.shipping.pickupLocation.longitude ?? null,
-            mapUrl: order.shipping.pickupLocation.mapUrl || "",
-          }
-        : null,
 
       orderStatus: order.status,
     });
