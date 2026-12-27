@@ -6047,6 +6047,99 @@ export const rejectCourierDelivery = async (req, res) => {
 
 
 
+/* =========================================================
+   CONFIRM COURIER COD CASH COLLECTION
+   PUT /api/order/courier/my-deliveries/:orderId/cash-collection
+   The courier must explicitly confirm receipt before payment is
+   marked Paid. This endpoint is restricted to the assigned courier.
+========================================================= */
+export const confirmCourierCashCollection = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const { orderId } = req.params;
+    const { cashCollected, amount } = req.body || {};
+
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Authentication required." });
+    }
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(400).json({ success: false, message: "Invalid order ID." });
+    }
+    if (cashCollected !== true) {
+      return res.status(400).json({ success: false, message: "Confirm that the cash was actually received from the customer." });
+    }
+
+    const courier = await Courier.findOne({ userId });
+    if (!courier || courier.verificationStatus !== "verified" || courier.isActive !== true || courier.status === "suspended") {
+      return res.status(403).json({ success: false, message: "Your courier account is not eligible." });
+    }
+
+    const order = await Order.findOne({ _id: orderId, "shipping.courier": courier._id });
+    if (!order) {
+      return res.status(404).json({ success: false, message: "Assigned delivery not found." });
+    }
+    if (order.shipping?.assignmentStatus !== "accepted") {
+      return res.status(409).json({ success: false, message: "Accept this delivery before collecting payment." });
+    }
+
+    const method = String(order.payment?.method || "").trim().toLowerCase();
+    if (method !== "cod" && method !== "cash on delivery") {
+      return res.status(400).json({ success: false, message: "Cash collection is available only for Cash on Delivery orders." });
+    }
+    if (!["Out for Delivery", "Delivered"].includes(order.status)) {
+      return res.status(409).json({ success: false, message: "Cash collection is available when the order is Out for Delivery or when a delivered COD order still has pending payment." });
+    }
+    if (order.payment?.status === "Paid") {
+      return res.status(200).json({ success: true, alreadyPaid: true, message: "This order is already marked as paid.", order });
+    }
+
+    const expectedAmount = Number(order.pricing?.total || 0);
+    const confirmedAmount = Number(amount);
+    if (!Number.isFinite(expectedAmount) || expectedAmount <= 0 || !Number.isFinite(confirmedAmount) || Math.abs(confirmedAmount - expectedAmount) > 0.009) {
+      return res.status(400).json({ success: false, message: "The confirmed cash amount does not match the order total.", expectedAmount });
+    }
+
+    const collectedAt = new Date();
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        "shipping.courier": courier._id,
+        "shipping.assignmentStatus": "accepted",
+        status: { $in: ["Out for Delivery", "Delivered"] },
+        "payment.method": { $in: ["COD", "Cash on Delivery", "cod", "cash on delivery"] },
+        "payment.status": "Pending",
+      },
+      {
+        $set: {
+          "payment.status": "Paid",
+          "payment.paymentDate": collectedAt,
+          "payment.transactionId": `COD-${order.orderNumber || order._id}`,
+          "payment.paymentFailureReason": "",
+          "payment.cashCollection.collected": true,
+          "payment.cashCollection.amount": expectedAmount,
+          "payment.cashCollection.method": "Cash",
+          "payment.cashCollection.collectedBy": userId,
+          "payment.cashCollection.collectedAt": collectedAt,
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updatedOrder) {
+      const latest = await Order.findById(orderId);
+      if (latest?.payment?.status === "Paid") {
+        return res.status(200).json({ success: true, alreadyPaid: true, message: "This order is already marked as paid.", order: latest });
+      }
+      return res.status(409).json({ success: false, message: "Payment could not be confirmed. Refresh the order and try again." });
+    }
+
+    return res.status(200).json({ success: true, message: "Cash collection confirmed. COD payment marked as Paid.", order: updatedOrder });
+  } catch (error) {
+    console.error("Courier COD cash collection error:", error);
+    return res.status(500).json({ success: false, message: "Unable to confirm cash collection." });
+  }
+};
+
 export const updateMyCourierDeliveryStatus = async (req, res) => {
   try {
     const userId = req.user?._id;
@@ -6227,6 +6320,19 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       }
     }
 
+    // COD must be explicitly collected and marked Paid before delivery completion.
+    if (status === "Delivered") {
+      const paymentMethod = String(order.payment?.method || "").trim().toLowerCase();
+      const isCod = paymentMethod === "cod" || paymentMethod === "cash on delivery";
+      if (isCod && order.payment?.status !== "Paid") {
+        return res.status(409).json({
+          success: false,
+          code: "COD_CASH_NOT_COLLECTED",
+          message: "Collect the COD amount and confirm cash collection before completing delivery.",
+        });
+      }
+    }
+
     // Calculate distance on the server from the immutable order pickup snapshot
     // and the customer's saved delivery coordinates. Never trust app input.
     let verifiedDistanceKm = null;
@@ -6389,8 +6495,7 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
       }
     }
 
-    // 15. Seller wallet settlement remains separate.
-    // COD collection/payment verification must be implemented first.
+    // 15. Seller wallet settlement remains separate. COD collection is confirmed by the dedicated courier endpoint.
 
     // 16. Success response
     return res.status(200).json({

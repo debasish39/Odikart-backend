@@ -26,6 +26,7 @@ import {
   completeRefund,
   getMyCourierDeliveries,
   updateMyCourierDeliveryStatus,
+  confirmCourierCashCollection,
   acceptCourierDelivery,
   rejectCourierDelivery,
   updateOrderPickupLocation,
@@ -78,6 +79,13 @@ router.put(
   authMiddleware,
   authorizeCourier,
   rejectCourierDelivery
+);
+
+router.put(
+  "/courier/my-deliveries/:orderId/cash-collection",
+  authMiddleware,
+  authorizeCourier,
+  confirmCourierCashCollection
 );
 
 router.put(

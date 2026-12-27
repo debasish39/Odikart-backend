@@ -495,6 +495,37 @@ marketplace: {
         type: Date,
       },
 
+      // COD cash collection details recorded by the assigned courier.
+      cashCollection: {
+        collected: {
+          type: Boolean,
+          default: false,
+        },
+
+        amount: {
+          type: Number,
+          default: 0,
+          min: 0,
+        },
+
+        method: {
+          type: String,
+          enum: ["", "Cash"],
+          default: "",
+        },
+
+        collectedBy: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "User",
+          default: null,
+        },
+
+        collectedAt: {
+          type: Date,
+          default: null,
+        },
+      },
+
       gateway: {
         orderId: {
           type: String,
