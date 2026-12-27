@@ -1,4 +1,3 @@
-
 import express from "express";
 
 import {
@@ -28,6 +27,7 @@ import {
   updateMyCourierDeliveryStatus,
   acceptCourierDelivery,
   rejectCourierDelivery,
+  updateOrderPickupLocation,
 } from "../controllers/orderController.js";
 
 import {
@@ -64,6 +64,7 @@ router.get(
   authorizeCourier,
   getMyCourierDeliveries
 );
+
 router.put(
   "/courier/my-deliveries/:orderId/accept",
   authMiddleware,
@@ -77,12 +78,14 @@ router.put(
   authorizeCourier,
   rejectCourierDelivery
 );
+
 router.put(
   "/courier/my-deliveries/:orderId/status",
   authMiddleware,
   authorizeCourier,
   updateMyCourierDeliveryStatus
 );
+
 /* =====================================================
    CUSTOMER ORDER DETAILS / TRACKING
 ===================================================== */
@@ -130,6 +133,17 @@ router.put(
   authMiddleware,
   authorizeRoles("seller", "admin"),
   updateOrderStatus
+);
+
+/* =====================================================
+   ADMIN: UPDATE ORDER PICKUP LOCATION
+===================================================== */
+
+router.put(
+  "/order/:orderId/pickup-location",
+  authMiddleware,
+  authorizeRoles("admin"),
+  updateOrderPickupLocation
 );
 
 /* =====================================================

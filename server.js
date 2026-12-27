@@ -7,6 +7,7 @@ import connectDB from "./config/db.js";
 import aiRoutes from "./routes/aiRoutes.js";
 import bannerRoutes from "./routes/bannerRoutes.js";
 import courierAssignmentSettingsRoutes from "./routes/courierAssignmentSettingsRoutes.js";
+import warehouseRoutes from "./routes/warehouseRoutes.js";
 
 /* =====================================
    ROUTES
@@ -246,7 +247,7 @@ app.use(
   "/api/couriers",
   courierRoutes
 );
-
+app.use("/api/admin/warehouses", warehouseRoutes);
 /* =====================================================
    COURIER ASSIGNMENT SETTINGS
 ===================================================== */

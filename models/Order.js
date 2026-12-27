@@ -871,6 +871,62 @@ marketplace: {
         trim: true,
       },
 
+      /* =====================================================
+         ADMIN-ENTERED SELLER / SHOP PICKUP LOCATION
+         Each order can have its own pickup location.
+      ===================================================== */
+
+      pickupLocation: {
+        name: {
+          type: String,
+          default: "",
+          trim: true,
+        },
+
+        contactPerson: {
+          type: String,
+          default: "",
+          trim: true,
+        },
+
+        phone: {
+          type: String,
+          default: "",
+          trim: true,
+        },
+
+        address: {
+          type: String,
+          default: "",
+          trim: true,
+        },
+
+        latitude: {
+          type: Number,
+          default: null,
+          min: -90,
+          max: 90,
+        },
+
+        longitude: {
+          type: Number,
+          default: null,
+          min: -180,
+          max: 180,
+        },
+
+        updatedBy: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "User",
+          default: null,
+        },
+
+        updatedAt: {
+          type: Date,
+          default: null,
+        },
+      },
+
       /*
        * INDIVIDUAL DELIVERY PARTNER
        * Keep this reference unchanged for existing courier assignment flows.
@@ -935,6 +991,41 @@ marketplace: {
         default: "",
         trim: true,
       },
+
+// Multiple courier offers for automatic broadcast.
+// shipping.courier remains the single winning courier.
+assignmentOffers: [
+  {
+    courier: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Courier",
+      required: true,
+    },
+
+    status: {
+      type: String,
+      enum: ["pending", "rejected", "accepted", "expired"],
+      default: "pending",
+    },
+
+    offeredAt: {
+      type: Date,
+      default: Date.now,
+    },
+
+    respondedAt: {
+      type: Date,
+      default: null,
+    },
+
+    rejectionReason: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+  },
+],
+
       // Expected delivery date supplied by the company or admin.
       estimatedDelivery: {
         type: Date,

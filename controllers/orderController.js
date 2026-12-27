@@ -1,5 +1,3 @@
-
-
 import mongoose from "mongoose";
 import crypto from "crypto";
 
@@ -3346,6 +3344,159 @@ try {
 
 
 
+/* =========================================================
+   UPDATE ORDER PICKUP LOCATION - ADMIN
+========================================================= */
+
+export const updateOrderPickupLocation = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const {
+      name,
+      contactPerson,
+      phone,
+      address,
+      latitude,
+      longitude,
+    } = req.body || {};
+
+    // 1. Validate order ID
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid order ID",
+      });
+    }
+
+    // 2. Validate required pickup details
+    const pickupName = String(name || "").trim();
+    const pickupAddress = String(address || "").trim();
+
+    if (!pickupName || !pickupAddress) {
+      return res.status(400).json({
+        success: false,
+        message: "Pickup location name and address are required",
+      });
+    }
+
+    // 3. Validate optional coordinates
+    const hasLatitude =
+      latitude !== undefined &&
+      latitude !== null &&
+      String(latitude).trim() !== "";
+
+    const hasLongitude =
+      longitude !== undefined &&
+      longitude !== null &&
+      String(longitude).trim() !== "";
+
+    if (hasLatitude !== hasLongitude) {
+      return res.status(400).json({
+        success: false,
+        message: "Both latitude and longitude are required",
+      });
+    }
+
+    let validLatitude = null;
+    let validLongitude = null;
+
+    if (hasLatitude && hasLongitude) {
+      validLatitude = Number(latitude);
+      validLongitude = Number(longitude);
+
+      if (
+        !Number.isFinite(validLatitude) ||
+        !Number.isFinite(validLongitude) ||
+        validLatitude < -90 ||
+        validLatitude > 90 ||
+        validLongitude < -180 ||
+        validLongitude > 180 ||
+        (validLatitude === 0 && validLongitude === 0)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid pickup coordinates",
+        });
+      }
+    }
+
+    // 4. Update only orders that are ready for pickup and not assigned.
+    const order = await Order.findOneAndUpdate(
+      {
+        _id: orderId,
+        status: "Ready for Pickup",
+        $or: [
+          { "shipping.courier": null },
+          { "shipping.courier": { $exists: false } },
+        ],
+      },
+      {
+        $set: {
+          "shipping.pickupLocation.name": pickupName,
+          "shipping.pickupLocation.contactPerson": String(
+            contactPerson || ""
+          ).trim(),
+          "shipping.pickupLocation.phone": String(phone || "").trim(),
+          "shipping.pickupLocation.address": pickupAddress,
+          "shipping.pickupLocation.latitude": validLatitude,
+          "shipping.pickupLocation.longitude": validLongitude,
+          "shipping.pickupLocation.updatedBy": req.user._id,
+          "shipping.pickupLocation.updatedAt": new Date(),
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+      }
+    );
+
+    if (!order) {
+      const existingOrder = await Order.findById(orderId)
+        .select("status shipping.courier")
+        .lean();
+
+      if (!existingOrder) {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found",
+        });
+      }
+
+      if (existingOrder.status !== "Ready for Pickup") {
+        return res.status(400).json({
+          success: false,
+          message: `Pickup location can only be updated when the order is Ready for Pickup. Current status: ${existingOrder.status}`,
+        });
+      }
+
+      if (existingOrder.shipping?.courier) {
+        return res.status(409).json({
+          success: false,
+          message: "Pickup location cannot be changed after a courier has been assigned",
+        });
+      }
+
+      return res.status(409).json({
+        success: false,
+        message: "Pickup location could not be updated. Please refresh and try again.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Pickup location updated successfully",
+      pickupLocation: order.shipping.pickupLocation,
+    });
+  } catch (error) {
+    console.error("UPDATE ORDER PICKUP LOCATION ERROR:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Failed to update pickup location",
+    });
+  }
+};
+
 export const assignCourier = async (req, res) => {
   let reservedCourierId = null;
   let reservedOrderId = null;
@@ -3367,7 +3518,14 @@ export const assignCourier = async (req, res) => {
     ===================================================== */
 
     const { orderId } = req.params;
-    const { courierId, estimatedDelivery } = req.body || {};
+    const { courierId, estimatedDelivery, replacePending = false } = req.body || {};
+
+    if (typeof replacePending !== "boolean") {
+      return res.status(400).json({
+        success: false,
+        message: "replacePending must be true or false",
+      });
+    }
 
     /* =====================================================
        3. VALIDATE IDS
@@ -3433,11 +3591,28 @@ export const assignCourier = async (req, res) => {
       });
     }
 
-    // Do not overwrite an existing pending or accepted assignment.
-    if (
-      order.shipping?.courier &&
-      order.shipping?.assignmentStatus !== "rejected"
-    ) {
+    const currentAssignmentStatus = String(order.shipping?.assignmentStatus || "").toLowerCase();
+    const previousCourierId = order.shipping?.courier || null;
+    const isReplacingPending = replacePending === true;
+
+    // Reassignment is permitted only for a genuinely pending assignment.
+    // Accepted assignments must never be silently replaced.
+    if (isReplacingPending) {
+      if (currentAssignmentStatus !== "pending" || !previousCourierId) {
+        return res.status(409).json({
+          success: false,
+          code: "NO_PENDING_ASSIGNMENT_TO_REPLACE",
+          message: "Only a pending courier request can be reassigned.",
+        });
+      }
+      if (String(previousCourierId) === String(courierId)) {
+        return res.status(400).json({
+          success: false,
+          code: "SAME_COURIER_REASSIGNMENT",
+          message: "Choose a different courier for reassignment.",
+        });
+      }
+    } else if (previousCourierId && currentAssignmentStatus !== "rejected") {
       return res.status(409).json({
         success: false,
         code: "ORDER_ALREADY_ASSIGNED",
@@ -3666,21 +3841,28 @@ export const assignCourier = async (req, res) => {
           _id: order._id,
           status: "Ready for Pickup",
 
-          $and: [
-            {
-              $or: [
-                { "shipping.courier": null },
-                { "shipping.courier": { $exists: false } },
-              ],
-            },
-            {
-              $or: [
-                { "shipping.assignmentStatus": null },
-                { "shipping.assignmentStatus": { $exists: false } },
-                { "shipping.assignmentStatus": "rejected" },
-              ],
-            },
-          ],
+          ...(isReplacingPending
+            ? {
+                "shipping.courier": previousCourierId,
+                "shipping.assignmentStatus": "pending",
+              }
+            : {
+                $and: [
+                  {
+                    $or: [
+                      { "shipping.courier": null },
+                      { "shipping.courier": { $exists: false } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { "shipping.assignmentStatus": null },
+                      { "shipping.assignmentStatus": { $exists: false } },
+                      { "shipping.assignmentStatus": "rejected" },
+                    ],
+                  },
+                ],
+              }),
         },
         {
           $set: {
@@ -3734,6 +3916,38 @@ export const assignCourier = async (req, res) => {
       });
     }
 
+    // The order now atomically belongs to the new courier. Release the
+    // previous pending courier reservation. Matching activeDelivery prevents
+    // accidentally clearing a different delivery reservation.
+    if (isReplacingPending && previousCourierId) {
+      try {
+        const releasedPreviousCourier = await Courier.updateOne(
+          {
+            _id: previousCourierId,
+            activeDelivery: order._id,
+            status: { $in: ["available", "busy"] },
+          },
+          {
+            $set: {
+              activeDelivery: null,
+              status: "available",
+            },
+          }
+        );
+
+        if (releasedPreviousCourier.modifiedCount !== 1) {
+          console.warn("Previous pending courier reservation was already released or changed:", {
+            orderId: String(order._id),
+            previousCourierId: String(previousCourierId),
+          });
+        }
+      } catch (releaseError) {
+        // The new assignment is already committed. Log cleanup failure without
+        // rolling back the new courier reservation or returning a false failure.
+        console.error("PREVIOUS COURIER RESERVATION CLEANUP FAILED:", releaseError);
+      }
+    }
+
     console.log("ORDER ASSIGNMENT CREATED:", {
       orderId: String(updatedOrder._id),
       orderNumber: updatedOrder.orderNumber,
@@ -3783,6 +3997,17 @@ export const assignCourier = async (req, res) => {
               orderNumber: String(updatedOrder.orderNumber || ""),
               assignmentStatus: "pending",
               screen: "order-details",
+              // FCM data values must be strings. Keep this compact;
+              // the courier app can also refresh the full order details.
+              pickupLocation: JSON.stringify({
+                name: updatedOrder.shipping?.pickupLocation?.name || "",
+                contactPerson: updatedOrder.shipping?.pickupLocation?.contactPerson || "",
+                phone: updatedOrder.shipping?.pickupLocation?.phone || "",
+                address: updatedOrder.shipping?.pickupLocation?.address || "",
+                latitude: updatedOrder.shipping?.pickupLocation?.latitude ?? null,
+                longitude: updatedOrder.shipping?.pickupLocation?.longitude ?? null,
+                mapUrl: updatedOrder.shipping?.pickupLocation?.mapUrl || "",
+              }),
             },
 
             android: {
@@ -3872,7 +4097,9 @@ export const assignCourier = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: "Delivery assignment sent to courier. Waiting for acceptance.",
+      message: isReplacingPending
+        ? "Pending delivery request reassigned to another courier. Waiting for acceptance."
+        : "Delivery assignment sent to courier. Waiting for acceptance.",
 
       trackingNumber,
       trackingUrl,
@@ -4397,6 +4624,20 @@ export const getCourierDetails = async (req, res) => {
         order.shipping?.estimatedDelivery ||
         courier?.estimatedDeliveryMinutes ||
         null,
+
+      // Warehouse pickup details are returned to the courier/order
+      // details consumer, including the saved map link and coordinates.
+      pickupLocation: order.shipping?.pickupLocation
+        ? {
+            name: order.shipping.pickupLocation.name || "",
+            contactPerson: order.shipping.pickupLocation.contactPerson || "",
+            phone: order.shipping.pickupLocation.phone || "",
+            address: order.shipping.pickupLocation.address || "",
+            latitude: order.shipping.pickupLocation.latitude ?? null,
+            longitude: order.shipping.pickupLocation.longitude ?? null,
+            mapUrl: order.shipping.pickupLocation.mapUrl || "",
+          }
+        : null,
 
       orderStatus: order.status,
     });
