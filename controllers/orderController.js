@@ -1,3 +1,5 @@
+
+
 import mongoose from "mongoose";
 import crypto from "crypto";
 
@@ -3593,12 +3595,55 @@ export const assignCourier = async (req, res) => {
       });
     }
 
-    const savedPickup = order.shipping?.pickupLocation;
-    if (!savedPickup?.name?.trim() || !savedPickup?.address?.trim()) {
+    const savedPickup = order.shipping?.pickupLocation || {};
+    const pickupLatitude = Number(savedPickup.latitude);
+    const pickupLongitude = Number(savedPickup.longitude);
+    const pickupCoordinatesValid =
+      savedPickup.latitude !== null && savedPickup.latitude !== undefined && String(savedPickup.latitude).trim() !== "" &&
+      savedPickup.longitude !== null && savedPickup.longitude !== undefined && String(savedPickup.longitude).trim() !== "" &&
+      Number.isFinite(pickupLatitude) && pickupLatitude >= -90 && pickupLatitude <= 90 &&
+      Number.isFinite(pickupLongitude) && pickupLongitude >= -180 && pickupLongitude <= 180;
+
+    if (
+      !String(savedPickup.name || "").trim() ||
+      !String(savedPickup.address || "").trim() ||
+      !String(savedPickup.phone || "").trim() ||
+      !pickupCoordinatesValid
+    ) {
       return res.status(409).json({
         success: false,
-        code: "PICKUP_LOCATION_REQUIRED",
-        message: "Save the warehouse pickup name and complete address before assigning a courier.",
+        code: "PICKUP_LOCATION_INCOMPLETE",
+        message: "Before assigning a courier, save the pickup name, complete address, contact phone, and valid latitude/longitude.",
+      });
+    }
+
+    const deliveryAddress = order.deliveryAddress || {};
+    const deliveryDetails = deliveryAddress.address || {};
+    const deliveryLocation = deliveryAddress.location || {};
+    const deliveryLatitude = Number(deliveryLocation.latitude);
+    const deliveryLongitude = Number(deliveryLocation.longitude);
+    const deliveryAddressText = [
+      deliveryDetails.addressLine1,
+      deliveryDetails.addressLine2,
+      deliveryDetails.area,
+      deliveryDetails.landmark,
+      deliveryDetails.city,
+      deliveryDetails.district,
+      deliveryDetails.state,
+      deliveryDetails.postalCode,
+      deliveryDetails.country,
+    ].filter((value) => String(value || "").trim()).join(", ");
+    const deliveryCoordinatesValid =
+      deliveryLocation.latitude !== null && deliveryLocation.latitude !== undefined &&
+      deliveryLocation.longitude !== null && deliveryLocation.longitude !== undefined &&
+      Number.isFinite(deliveryLatitude) && deliveryLatitude >= -90 && deliveryLatitude <= 90 &&
+      Number.isFinite(deliveryLongitude) && deliveryLongitude >= -180 && deliveryLongitude <= 180;
+
+    if (!deliveryAddressText || !deliveryCoordinatesValid) {
+      return res.status(409).json({
+        success: false,
+        code: "DELIVERY_LOCATION_INCOMPLETE",
+        message: "Customer delivery address and valid map coordinates are required before assigning a courier.",
       });
     }
 
