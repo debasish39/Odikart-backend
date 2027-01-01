@@ -1,5 +1,8 @@
 import express from "express";
-
+import {
+  getCourierEarningsDashboard,
+  getCourierEarningsHistory,
+} from "../controllers/courierEarningController.js";
 /* =========================================
    EXISTING COURIER CONTROLLER
 ========================================= */
@@ -180,7 +183,22 @@ router.delete(
 router.put("/availability/online", verifiedCourierAuth, setCourierAvailable);
 
 router.put("/availability/offline", verifiedCourierAuth, setCourierOffline);
+/* =========================================================
+   6. COURIER EARNINGS
+   Only verified and active couriers can view their earnings.
+========================================================= */
 
+router.get(
+  "/earnings/dashboard",
+  verifiedCourierAuth,
+  getCourierEarningsDashboard
+);
+
+router.get(
+  "/earnings/history",
+  verifiedCourierAuth,
+  getCourierEarningsHistory
+);
 /* =========================================================
    6. LIVE LOCATION UPDATES
 ========================================================= */
