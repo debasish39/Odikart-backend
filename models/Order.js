@@ -331,6 +331,53 @@ const orderSchema = new mongoose.Schema(
     },
 
     /* =====================================
+       FULFILLMENT WAREHOUSE
+    ===================================== */
+
+    warehouse: {
+      warehouseId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Warehouse",
+        default: null,
+        index: true,
+      },
+
+      name: {
+        type: String,
+        default: "",
+        trim: true,
+      },
+
+      code: {
+        type: String,
+        default: "",
+        trim: true,
+      },
+
+      address: {
+        type: String,
+        default: "",
+        trim: true,
+      },
+
+      latitude: {
+        type: Number,
+        default: null,
+      },
+
+      longitude: {
+        type: Number,
+        default: null,
+      },
+
+      mapUrl: {
+        type: String,
+        default: "",
+        trim: true,
+      },
+    },
+
+    /* =====================================
        PRICE DETAILS
     ===================================== */
 
@@ -1185,6 +1232,35 @@ assignmentOffers: [
       },
 
       restoredAt: {
+        type: Date,
+        default: null,
+      },
+
+      // Warehouse inventory reservation lifecycle.
+      reservationStatus: {
+        type: String,
+        enum: ["not_reserved", "reserved", "committed", "released"],
+        default: "not_reserved",
+        index: true,
+      },
+
+      reservedAt: {
+        type: Date,
+        default: null,
+      },
+
+      reservationExpiresAt: {
+        type: Date,
+        default: null,
+        index: true,
+      },
+
+      committedAt: {
+        type: Date,
+        default: null,
+      },
+
+      releasedAt: {
         type: Date,
         default: null,
       },

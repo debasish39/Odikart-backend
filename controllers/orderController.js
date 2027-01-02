@@ -21,6 +21,11 @@ import { notifyAdminsSafely } from "../utils/adminNotificationService.js";
 import { calculateOrderFinancials } from "../utils/financialCalculationService.js";
 import { firebaseMessaging } from "../config/firebaseAdmin.js";
 import { createCourierEarning } from "../utils/earningService.js";
+import {
+  reserveWarehouseInventory,
+  releaseWarehouseReservation,
+  commitWarehouseReservation,
+} from "../utils/warehouseInventoryService.js";
 /* =========================================================
    CUSTOM ORDER VALIDATION ERROR
 ========================================================= */
@@ -360,7 +365,6 @@ const removePrivateDeliveryOtpFields = (orderObject) => {
 ========================================================= */
 
 export const saveOrder = async (req, res) => {
-  let stockDeducted = [];
 
   try {
     /* =====================================================
@@ -645,20 +649,10 @@ export const saveOrder = async (req, res) => {
       }
 
       /* =================================================
-         10. STOCK
+         10. WAREHOUSE STOCK
+         Availability is checked against WarehouseInventory
+         after all order items have been validated.
       ================================================= */
-
-      const availableStock = Number(variant.stock || 0);
-
-      if (availableStock < quantity) {
-        return res.status(400).json({
-          success: false,
-
-          code: "INSUFFICIENT_STOCK",
-
-          message: `${product.title} has only ${availableStock} item(s) available`,
-        });
-      }
 
       /* =================================================
          11. QUANTITY LIMIT
@@ -1144,48 +1138,50 @@ const finalItemSubtotal = itemSubtotal;
     }
 
     /* =====================================================
-       25. STOCK DEDUCTION
+       25. WAREHOUSE RESERVATION + SAVE ORDER
+       Reserve stock and save the order in one MongoDB
+       transaction. Physical stock is not deducted here.
     ===================================================== */
 
-    for (const item of formattedItems) {
-      const result = await Product.updateOne(
-        {
-          _id: item.productId,
+    const session = await mongoose.startSession();
+    let savedOrder;
 
-          "variants.sku": item.variantSku,
+    try {
+      await session.withTransaction(async () => {
+        const reservation = await reserveWarehouseInventory({
+          items: formattedItems,
+          postalCode,
+          session,
+        });
 
-          "variants.stock": {
-            $gte: item.quantity,
-          },
-        },
+        const selectedWarehouse = reservation.warehouse;
+        order.warehouse = {
+          warehouseId: selectedWarehouse._id,
+          name: selectedWarehouse.name || "",
+          code: selectedWarehouse.code || "",
+          address: selectedWarehouse.address || "",
+          latitude: Number(selectedWarehouse.latitude),
+          longitude: Number(selectedWarehouse.longitude),
+          mapUrl: selectedWarehouse.mapUrl || "",
+        };
 
-        {
-          $inc: {
-            "variants.$.stock": -item.quantity,
+        const reservedAt = reservation.reservedAt || new Date();
+        order.stock.reservationStatus = "reserved";
+        order.stock.reservedAt = reservedAt;
+        order.stock.reservationExpiresAt =
+          paymentMethod === "Razorpay"
+            ? new Date(reservedAt.getTime() + 9 * 60 * 1000)
+            : null;
+        order.stock.deducted = false;
+        order.stock.restored = false;
+        order.stock.releasedAt = null;
+        order.stock.committedAt = null;
 
-            "variants.$.sold": item.quantity,
-          },
-        },
-      );
-
-      if (result.matchedCount !== 1 || result.modifiedCount !== 1) {
-        throw new Error(`Stock unavailable for ${item.title}`);
-      }
-
-      stockDeducted.push({
-        productId: item.productId,
-
-        variantSku: item.variantSku,
-
-        quantity: item.quantity,
+        savedOrder = await order.save({ session });
       });
+    } finally {
+      await session.endSession();
     }
-
-    /* =====================================================
-       26. SAVE ORDER
-    ===================================================== */
-
-    const savedOrder = await order.save();
 
     /* =====================================================
        27. ADMIN IN-APP + ANDROID PUSH NOTIFICATION
@@ -1452,35 +1448,13 @@ const finalItemSubtotal = itemSubtotal;
           : null,
     });
   } catch (error) {
-    /* =====================================================
-       30. ROLLBACK STOCK
-    ===================================================== */
+    // Warehouse reservation and order save are transactional; an aborted
+    // transaction automatically rolls back every reserved inventory row.
 
-    if (stockDeducted.length > 0) {
-      for (const item of stockDeducted) {
-        try {
-          await Product.updateOne(
-            {
-              _id: item.productId,
-
-              "variants.sku": item.variantSku,
-            },
-
-            {
-              $inc: {
-                "variants.$.stock": item.quantity,
-
-                "variants.$.sold": -item.quantity,
-              },
-            },
-          );
-        } catch (rollbackError) {}
-      }
-    }
-
-    return res.status(500).json({
+    const isWarehouseUnavailable = error.code === "WAREHOUSE_STOCK_UNAVAILABLE";
+    return res.status(isWarehouseUnavailable ? 409 : 500).json({
       success: false,
-
+      code: error.code || "ORDER_CREATION_FAILED",
       message: error.message || "Failed to save order",
     });
   }
@@ -2213,114 +2187,78 @@ export const cancelOrder = async (req, res) => {
     }
 
     /* =====================================================
-       STOCK RESTORATION
-       Do not add stock twice if it was already restored.
-    ===================================================== */
-
-    const stockAlreadyRestored = order.stock?.restored === true;
-    const restoredItems = [];
-
-    console.log("STOCK RESTORATION DEBUG:", {
-      stockAlreadyRestored,
-      orderId: order._id.toString(),
-    });
-
-    if (!stockAlreadyRestored) {
-      try {
-        for (const item of order.items || []) {
-          const quantity = Number(item.quantity || 0);
-
-          if (!item.productId || quantity <= 0) {
-            continue;
-          }
-
-          const result = await Product.updateOne(
-            {
-              _id: item.productId,
-              "variants.sku": item.variantSku,
-            },
-            {
-              $inc: {
-                "variants.$.stock": quantity,
-                "variants.$.sold": -quantity,
-              },
-            },
-          );
-
-          if (result.matchedCount !== 1 || result.modifiedCount !== 1) {
-            throw new Error(
-              `Stock restoration failed for ${item.title} (${item.variantSku})`,
-            );
-          }
-
-          restoredItems.push({
-            productId: item.productId,
-            variantSku: item.variantSku,
-            quantity,
-          });
-        }
-      } catch (stockError) {
-        console.error("ORDER STOCK RESTORATION ERROR:", stockError);
-
-        return res.status(500).json({
-          success: false,
-          refundHandled,
-          refundHandled,
-          stockRestorationFailed: true,
-          message:
-            "Payment refund was handled, but stock restoration failed. Please contact support immediately.",
-        });
-      }
-    } else {
-      console.log(
-        "STOCK RESTORATION: Already restored. Skipping duplicate inventory update.",
-      );
-    }
-
-    /* =====================================================
-       MARK CANCELLED
+       RELEASE INVENTORY
+       New warehouse orders release reservedStock. Legacy orders
+       without a warehouse reservation retain the old restoration
+       behaviour so historical orders remain cancellable.
     ===================================================== */
 
     const now = new Date();
+    const stockAlreadyRestored = order.stock?.restored === true;
 
-    order.cancelled = true;
+    if (!stockAlreadyRestored) {
+      const session = await mongoose.startSession();
+      try {
+        await session.withTransaction(async () => {
+          if (order.stock?.reservationStatus === "reserved") {
+            await releaseWarehouseReservation({ order, session });
+            order.stock.reservationStatus = "released";
+            order.stock.releasedAt = now;
+            order.stock.deducted = false;
+          } else if (
+            !order.stock?.reservationStatus ||
+            order.stock?.reservationStatus === "not_reserved"
+          ) {
+            // Backward compatibility: older orders deducted Product variant stock
+            // at checkout and may not have persisted stock.deducted reliably.
+            for (const item of order.items || []) {
+              const quantity = Number(item.quantity || 0);
+              if (!item.productId || quantity <= 0) continue;
+              const result = await Product.updateOne(
+                { _id: item.productId, "variants.sku": item.variantSku },
+                { $inc: { "variants.$.stock": quantity, "variants.$.sold": -quantity } },
+                { session },
+              );
+              if (result.matchedCount !== 1 || result.modifiedCount !== 1) {
+                throw new Error(`Legacy stock restoration failed for ${item.title} (${item.variantSku})`);
+              }
+            }
+            order.stock.restored = true;
+            order.stock.restoredAt = now;
+          } else if (order.stock?.reservationStatus === "committed") {
+            throw new Error("Delivered/committed warehouse stock cannot be released by cancellation.");
+          }
 
-    order.cancelledAt = now;
+          order.cancelled = true;
+          order.cancelledAt = now;
+          order.cancelledBy = req.user.role;
+          order.status = "Cancelled";
+          if (!order.cancellation) order.cancellation = {};
+          order.cancellation.allowed = true;
+          order.cancellation.cancelled = true;
+          order.cancellation.cancelledAt = now;
 
-    order.cancelledBy = req.user.role;
+          if (order.stock?.reservationStatus === "released") {
+            order.stock.restored = true;
+            order.stock.restoredAt = now;
+          }
 
-    order.status = "Cancelled";
-
-    if (!order.cancellation) {
-      order.cancellation = {};
+          appendStatusHistory(order, "Cancelled", req.user._id, "Order cancelled by customer/admin");
+          await order.save({ session, validateBeforeSave: false });
+        });
+      } catch (stockError) {
+        console.error("ORDER INVENTORY RELEASE ERROR:", stockError);
+        return res.status(500).json({
+          success: false,
+          stockRestorationFailed: true,
+          message: stockError.message || "Inventory release failed. Please contact support.",
+        });
+      } finally {
+        await session.endSession();
+      }
+    } else {
+      return res.status(400).json({ success: false, message: "Order inventory was already restored." });
     }
-
-    order.cancellation.allowed = true;
-
-    order.cancellation.cancelled = true;
-
-    order.cancellation.cancelledAt = now;
-
-    if (!order.stock) {
-      order.stock = {};
-    }
-
-    order.stock.deducted = true;
-
-    order.stock.restored = true;
-
-    order.stock.restoredAt = now;
-
-    appendStatusHistory(
-      order,
-      "Cancelled",
-      req.user._id,
-      "Order cancelled by customer/admin",
-    );
-
-    await order.save({
-      validateBeforeSave: false,
-    });
 
     /* =====================================================
        WEBSITE / IN-APP CANCELLATION NOTIFICATION
@@ -3143,8 +3081,43 @@ export const updateOrderStatus = async (req, res) => {
     }
 
     /* =====================================================
-       UPDATE
+       UPDATE + WAREHOUSE INVENTORY COMMIT
+       Commit reserved stock only on final delivery.
     ===================================================== */
+
+    let deliveryInventorySession = null;
+    if (
+      ["Delivered", "Cancelled"].includes(status) &&
+      order.stock?.reservationStatus === "reserved"
+    ) {
+      deliveryInventorySession = await mongoose.startSession();
+      deliveryInventorySession.startTransaction();
+      try {
+        if (status === "Delivered") {
+          const committed = await commitWarehouseReservation({ order, session: deliveryInventorySession });
+          if (committed.committed) {
+            order.stock.reservationStatus = "committed";
+            order.stock.committedAt = committed.committedAt || new Date();
+            order.stock.deducted = true;
+            order.stock.restored = false;
+            order.stock.releasedAt = null;
+          }
+        } else {
+          const released = await releaseWarehouseReservation({ order, session: deliveryInventorySession });
+          if (released.released) {
+            order.stock.reservationStatus = "released";
+            order.stock.releasedAt = released.releasedAt || new Date();
+            order.stock.deducted = false;
+            order.stock.restored = true;
+            order.stock.restoredAt = order.stock.releasedAt;
+          }
+        }
+      } catch (inventoryError) {
+        await deliveryInventorySession.abortTransaction();
+        await deliveryInventorySession.endSession();
+        throw inventoryError;
+      }
+    }
 
     order.status = status;
 
@@ -3225,7 +3198,19 @@ export const updateOrderStatus = async (req, res) => {
 
     appendStatusHistory(order, status, req.user._id, remark || "");
 
-    await order.save();
+    if (deliveryInventorySession) {
+      try {
+        await order.save({ session: deliveryInventorySession });
+        await deliveryInventorySession.commitTransaction();
+      } catch (saveError) {
+        await deliveryInventorySession.abortTransaction();
+        throw saveError;
+      } finally {
+        await deliveryInventorySession.endSession();
+      }
+    } else {
+      await order.save();
+    }
 
     /* =====================================================
        WEBSITE / IN-APP ORDER NOTIFICATION
@@ -6397,9 +6382,25 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
     // 11. Prepare remark
     const safeRemark = String(remark ?? "").trim();
 
-    // 12. Atomic order update
-    // Also verify assignment is still accepted.
-    const updatedOrder = await Order.findOneAndUpdate(
+    // 12. Atomic order update + warehouse inventory commit.
+    // The reservation is consumed only after a valid delivery OTP.
+    const inventorySession = await mongoose.startSession();
+    let updatedOrder;
+    try {
+      await inventorySession.withTransaction(async () => {
+        if (status === "Delivered" && order.stock?.reservationStatus === "reserved") {
+          const committed = await commitWarehouseReservation({ order, session: inventorySession });
+          if (committed.committed) {
+            order.stock.reservationStatus = "committed";
+            order.stock.committedAt = committed.committedAt || now;
+            order.stock.deducted = true;
+            order.stock.restored = false;
+            order.stock.releasedAt = null;
+          }
+          await order.save({ session: inventorySession });
+        }
+
+        updatedOrder = await Order.findOneAndUpdate(
       {
         _id: orderId,
         "shipping.courier": courier._id,
@@ -6417,11 +6418,19 @@ export const updateMyCourierDeliveryStatus = async (req, res) => {
           },
         },
       },
-      {
-        new: true,
-        runValidators: true,
-      }
-    );
+          {
+            new: true,
+            runValidators: true,
+            session: inventorySession,
+          }
+        );
+        if (!updatedOrder) {
+          throw new Error("Order status changed during delivery. Inventory commit was rolled back; refresh and retry.");
+        }
+      });
+    } finally {
+      await inventorySession.endSession();
+    }
 
     if (!updatedOrder) {
       return res.status(409).json({

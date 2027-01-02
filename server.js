@@ -8,7 +8,7 @@ import aiRoutes from "./routes/aiRoutes.js";
 import bannerRoutes from "./routes/bannerRoutes.js";
 import courierAssignmentSettingsRoutes from "./routes/courierAssignmentSettingsRoutes.js";
 import warehouseRoutes from "./routes/warehouseRoutes.js";
-
+import { expireWarehouseReservations } from "./utils/expireWarehouseReservations.js";
 /* =====================================
    ROUTES
 ===================================== */
@@ -435,7 +435,40 @@ app.use(
 const PORT =
   process.env.PORT ||
   5000;
+/* =====================================================
+   WAREHOUSE RESERVATION EXPIRY WORKER
+===================================================== */
 
+let expiryWorkerRunning = false;
+
+const startWarehouseReservationWorker = () => {
+  console.log("⏳ Warehouse reservation expiry worker started");
+
+  const runExpiryWorker = async () => {
+    if (expiryWorkerRunning) return;
+
+    expiryWorkerRunning = true;
+
+    try {
+      const result = await expireWarehouseReservations();
+
+      console.log("📦 Warehouse reservation expiry:", result);
+    } catch (error) {
+      console.error(
+        "❌ Warehouse reservation expiry worker error:",
+        error
+      );
+    } finally {
+      expiryWorkerRunning = false;
+    }
+  };
+
+  // First check after 15 seconds.
+  setTimeout(runExpiryWorker, 15000);
+
+  // Repeat every 60 seconds.
+  setInterval(runExpiryWorker, 60000);
+};
 
 app.listen(
   PORT,
@@ -452,7 +485,7 @@ app.listen(
     console.log(
       `Server running on port ${PORT}`
     );
-
+startWarehouseReservationWorker();
     console.log(
       "Razorpay webhook endpoint:"
     );

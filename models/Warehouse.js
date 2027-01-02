@@ -55,6 +55,19 @@ const warehouseSchema = new mongoose.Schema(
       trim: true,
     },
 
+    // PIN codes this warehouse can serve.
+    serviceablePincodes: {
+      type: [
+        {
+          type: String,
+          trim: true,
+          match: /^[1-9][0-9]{5}$/,
+        },
+      ],
+      default: [],
+    },
+
+    // Only one warehouse can be the default.
     isDefault: {
       type: Boolean,
       default: false,
@@ -76,7 +89,6 @@ const warehouseSchema = new mongoose.Schema(
   }
 );
 
-// Only one warehouse can be default.
 warehouseSchema.index(
   { isDefault: 1 },
   {
@@ -87,9 +99,13 @@ warehouseSchema.index(
   }
 );
 
-const Warehouse = mongoose.model(
-  "Warehouse",
-  warehouseSchema
-);
+warehouseSchema.index({
+  isActive: 1,
+  serviceablePincodes: 1,
+});
+
+const Warehouse =
+  mongoose.models.Warehouse ||
+  mongoose.model("Warehouse", warehouseSchema);
 
 export default Warehouse;

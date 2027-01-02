@@ -2,6 +2,37 @@
 import mongoose from "mongoose";
 import Warehouse from "../models/Warehouse.js";
 
+
+// =====================================
+// SERVICEABLE PIN CODE HELPERS
+// =====================================
+const normalizeServiceablePincodes = (value) => {
+  if (!Array.isArray(value)) {
+    return {
+      valid: false,
+      pincodes: [],
+    };
+  }
+
+  const pincodes = value.map((pin) => String(pin).trim());
+
+  const hasInvalidPin = pincodes.some(
+    (pin) => !/^[1-9][0-9]{5}$/.test(pin)
+  );
+
+  if (hasInvalidPin) {
+    return {
+      valid: false,
+      pincodes: [],
+    };
+  }
+
+  return {
+    valid: true,
+    pincodes: [...new Set(pincodes)],
+  };
+};
+
 // =====================================
 // GET ALL WAREHOUSES
 // =====================================
@@ -39,6 +70,7 @@ export const createWarehouse = async (req, res) => {
       longitude,
       mapUrl,
       isDefault,
+      serviceablePincodes = [],
     } = req.body;
 
     if (
@@ -49,6 +81,17 @@ export const createWarehouse = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Name, code and address are required",
+      });
+    }
+
+    const pinResult = normalizeServiceablePincodes(
+      serviceablePincodes
+    );
+
+    if (!pinResult.valid) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide valid six-digit Indian PIN codes.",
       });
     }
 
@@ -112,6 +155,7 @@ export const createWarehouse = async (req, res) => {
               latitude: lat,
               longitude: lng,
               mapUrl: mapUrl?.trim() || "",
+              serviceablePincodes: pinResult.pincodes,
               isDefault: shouldBeDefault,
               isActive: true,
               createdBy: req.user?._id || null,
@@ -171,6 +215,7 @@ export const updateWarehouse = async (req, res) => {
       "latitude",
       "longitude",
       "mapUrl",
+      "serviceablePincodes",
     ];
 
     const updates = {};
@@ -179,6 +224,21 @@ export const updateWarehouse = async (req, res) => {
       if (req.body[field] !== undefined) {
         updates[field] = req.body[field];
       }
+    }
+
+    if (updates.serviceablePincodes !== undefined) {
+      const pinResult = normalizeServiceablePincodes(
+        updates.serviceablePincodes
+      );
+
+      if (!pinResult.valid) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide valid six-digit Indian PIN codes.",
+        });
+      }
+
+      updates.serviceablePincodes = pinResult.pincodes;
     }
 
     if (updates.name !== undefined) {
