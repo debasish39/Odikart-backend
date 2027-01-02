@@ -17,6 +17,13 @@ const warehouseSchema = new mongoose.Schema(
       trim: true,
     },
 
+    // Cloudinary warehouse image URL
+    imageUrl: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
     contactPerson: {
       type: String,
       default: "",

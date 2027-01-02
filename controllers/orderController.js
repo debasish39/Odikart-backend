@@ -1405,22 +1405,12 @@ const finalItemSubtotal = itemSubtotal;
     }
 
     /* =====================================================
-       28. MARK COUPON USED
+       COUPON USAGE IS NOT RECORDED HERE.
+       Razorpay orders may remain unpaid or fail and be retried.
+       Coupon usage must be recorded idempotently only after the
+       payment is authoritatively confirmed (or at the agreed COD
+       completion point), in the payment-success workflow.
     ===================================================== */
-
-    if (couponCode) {
-      await Coupon.findOneAndUpdate(
-        {
-          code: couponCode,
-        },
-
-        {
-          $addToSet: {
-            usedBy: req.user._id,
-          },
-        },
-      );
-    }
 
     /* =====================================================
        29. RESPONSE
@@ -2949,6 +2939,23 @@ export const rollbackOrderStatus = async (req, res) => {
     if (!history.some((entry) => String(entry.status || "") === String(status))) {
       return res.status(400).json({ success: false, message: "You can only restore a status recorded earlier in this order's history" });
     }
+    // A status rollback is only safe before inventory/payment side effects.
+    // Never rewrite a completed/cancelled order or an order whose warehouse
+    // reservation has already been committed/released without reconciliation.
+    const reservationState = String(order.stock?.reservationStatus || "");
+    const paymentState = String(order.payment?.status || "").toLowerCase();
+    if (
+      ["Delivered", "Cancelled"].includes(String(status)) ||
+      ["Delivered", "Cancelled"].includes(String(order.status)) ||
+      ["committed", "released"].includes(reservationState) ||
+      ["paid", "refunded", "partially_refunded"].includes(paymentState)
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "This order has payment, delivery, or inventory side effects. Use the dedicated reconciliation workflow instead of status rollback.",
+      });
+    }
+
     const previousStatus = order.status;
     order.status = status;
     appendStatusHistory(order, status, req.user._id, `ADMIN CORRECTION: ${previousStatus} → ${status}. Reason: ${String(reason).trim()}`);
@@ -2994,6 +3001,16 @@ export const updateOrderStatus = async (req, res) => {
         success: false,
 
         message: "Order not found",
+      });
+    }
+
+    // Delivery completion must go through the courier OTP verification
+    // endpoint. This admin/general status endpoint must never consume stock
+    // or mark an order delivered without the verified OTP transaction.
+    if (status === "Delivered") {
+      return res.status(403).json({
+        success: false,
+        message: "Orders can be marked Delivered only after successful courier OTP verification.",
       });
     }
 

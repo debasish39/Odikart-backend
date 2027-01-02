@@ -39,20 +39,52 @@ export const expireWarehouseReservations = async ({ now = new Date(), logger = c
       // Ask Razorpay for the current payment records; local webhook delivery
       // may be delayed. Never release when any payment is authorized/captured.
       const gatewayResult = await razorpay.orders.fetchPayments(gatewayOrderId);
-      const payments = Array.isArray(gatewayResult?.items) ? gatewayResult.items : [];
-      const protectedPayment = payments.some((payment) =>
-        ["authorized", "captured", "refunded"].includes(String(payment.status || "").toLowerCase()),
-      );
 
-      if (protectedPayment) {
+      // Do not interpret a malformed response as "no payment". Only a real
+      // Razorpay response with an items array is safe to evaluate.
+      if (!gatewayResult || !Array.isArray(gatewayResult.items)) {
+        summary.skippedUnknown += 1;
+        logger.warn?.(`[warehouse-expiry] Order ${candidate._id}: Razorpay returned an unrecognized payment response; reservation retained.`);
+        continue;
+      }
+
+      const payments = gatewayResult.items;
+      const paymentStatuses = payments.map((payment) =>
+        String(payment?.status || "").trim().toLowerCase(),
+      );
+      const knownStatuses = new Set(["created", "authorized", "captured", "refunded", "failed"]);
+      const hasUnknownStatus = paymentStatuses.some((status) => !knownStatuses.has(status));
+
+      // A successful/authorized/refunded payment must never be expired here.
+      if (paymentStatuses.some((status) =>
+        ["authorized", "captured", "refunded"].includes(status),
+      )) {
         summary.paidOrAuthorized += 1;
-        logger.info?.(`[warehouse-expiry] Order ${candidate._id} retained because Razorpay reports an authorized/captured payment.`);
+        logger.info?.(`[warehouse-expiry] Order ${candidate._id} retained because Razorpay reports an authorized, captured, or refunded payment.`);
+        continue;
+      }
+
+      // "created" may still be in progress. Unknown/missing statuses are
+      // ambiguous. Retain the reservation rather than risk overselling.
+      if (hasUnknownStatus || paymentStatuses.some((status) => status === "created")) {
+        summary.skippedUnknown += 1;
+        logger.warn?.(`[warehouse-expiry] Order ${candidate._id}: payment status is pending or unknown; reservation retained.`);
+        continue;
+      }
+
+      // At this point the API response is valid and either contains no payment
+      // attempts, or every returned payment attempt is explicitly failed.
+      // The order is re-read inside a transaction below before releasing stock.
+      if (paymentStatuses.some((status) => status !== "failed")) {
+        summary.skippedUnknown += 1;
+        logger.warn?.(`[warehouse-expiry] Order ${candidate._id}: payment state is not safe to expire; reservation retained.`);
         continue;
       }
 
       // Re-read and re-check inside a transaction to avoid racing with the
       // payment webhook or a customer retry that has already confirmed payment.
       const session = await mongoose.startSession();
+      let releasedInTransaction = false;
       try {
         await session.withTransaction(async () => {
           const order = await Order.findById(candidate._id).session(session);
@@ -66,26 +98,41 @@ export const expireWarehouseReservations = async ({ now = new Date(), logger = c
             new Date(order.stock.reservationExpiresAt).getTime() > now.getTime()
           ) return;
 
-          await releaseWarehouseReservation({ order, session });
+          const releaseResult = await releaseWarehouseReservation({ order, session });
+          if (!releaseResult?.released) return;
           order.stock.reservationStatus = "released";
           order.stock.releasedAt = now;
           order.stock.restored = true;
           order.stock.restoredAt = now;
           order.status = "Cancelled";
+          order.cancellation = order.cancellation || {};
           order.cancellation.reason = "Payment reservation expired";
           order.cancellation.cancelled = true;
           order.cancellation.cancelledAt = now;
           order.timeline = order.timeline || {};
           order.timeline.cancelledAt = now;
           await order.save({ session });
+          releasedInTransaction = true;
         });
       } finally {
         await session.endSession();
       }
 
-      // Count only if a post-transaction read confirms the reservation is released.
-      const updated = await Order.findById(candidate._id).select("stock.reservationStatus");
-      if (updated?.stock?.reservationStatus === "released") summary.released += 1;
+      // A transaction callback can be retried by the driver. Confirm the
+      // committed database state before reporting a successful release.
+      if (releasedInTransaction) {
+        const confirmedOrder = await Order.findById(candidate._id)
+          .select("status stock.reservationStatus");
+        if (
+          confirmedOrder?.status === "Cancelled" &&
+          confirmedOrder?.stock?.reservationStatus === "released"
+        ) {
+          summary.released += 1;
+        } else {
+          summary.skippedUnknown += 1;
+          logger.warn?.(`[warehouse-expiry] Order ${candidate._id}: transaction completed but release state could not be confirmed.`);
+        }
+      }
     } catch (error) {
       summary.failed += 1;
       logger.error?.(`[warehouse-expiry] Failed for order ${candidate._id}:`, error);

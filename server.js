@@ -47,7 +47,6 @@ const app =
    DATABASE
 ===================================================== */
 
-connectDB();
 /* =====================================================
    CORS
 ===================================================== */
@@ -470,33 +469,27 @@ const startWarehouseReservationWorker = () => {
   setInterval(runExpiryWorker, 60000);
 };
 
-app.listen(
-  PORT,
-  () => {
+const startServer = async () => {
+  try {
+    // Wait for MongoDB before accepting requests or starting background jobs.
+    await connectDB();
 
-    console.log(
-      "======================================"
-    );
+    app.listen(PORT, () => {
+      console.log("======================================");
+      console.log("🚀 ODiKart backend started");
+      console.log(`Server running on port ${PORT}`);
 
-    console.log(
-      "🚀 ODikart backend started"
-    );
+      // Start the expiry worker only after the database is connected.
+      startWarehouseReservationWorker();
 
-    console.log(
-      `Server running on port ${PORT}`
-    );
-startWarehouseReservationWorker();
-    console.log(
-      "Razorpay webhook endpoint:"
-    );
-
-    console.log(
-      `/api/payment/webhook`
-    );
-
-    console.log(
-      "======================================"
-    );
-
+      console.log("Razorpay webhook endpoint:");
+      console.log("/api/payment/webhook");
+      console.log("======================================");
+    });
+  } catch (error) {
+    console.error("❌ Backend startup failed:", error);
+    process.exit(1);
   }
-);
+};
+
+startServer();

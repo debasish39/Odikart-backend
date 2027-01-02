@@ -1,7 +1,10 @@
 
 import razorpay from "../utils/razorpay.js";
 import Order from "../models/Order.js";
+import Coupon from "../models/Coupon.js";
 import crypto from "crypto";
+import mongoose from "mongoose";
+import { fetchAndValidateCapturedPayment } from "../utils/razorpayPaymentValidation.js";
 
 
 /* =========================================================
@@ -615,352 +618,191 @@ export const createOrder =
    VERIFY PAYMENT
 ========================================================= */
 
-export const verifyPayment =
-  async (
-    req,
-    res
-  ) => {
-
-    try {
-
-      console.log(
-        "======================================"
-      );
-
-      console.log(
-        "🔐 VERIFY RAZORPAY PAYMENT"
-      );
-
-      console.log(
-        "User:",
-        req.user?._id
-      );
-
-      console.log(
-        "======================================"
-      );
-
-
-      /* ===================================================
-         BODY
-      =================================================== */
-
-      const {
-        razorpay_order_id,
-        razorpay_payment_id,
-        razorpay_signature,
-      } =
-        req.body || {};
-
-
-      console.log(
-        "Razorpay Order ID:",
-        razorpay_order_id
-      );
-
-      console.log(
-        "Razorpay Payment ID:",
-        razorpay_payment_id
-      );
-
-      console.log(
-        "Signature received:",
-        Boolean(
-          razorpay_signature
-        )
-      );
-
-
-      /* ===================================================
-         VALIDATION
-      =================================================== */
-
-      if (
-        !razorpay_order_id ||
-        !razorpay_payment_id ||
-        !razorpay_signature
-      ) {
-
-        return res.status(400).json({
-
-          success: false,
-
-          message:
-            "Missing payment fields",
-
-        });
-
-      }
-
-
-      /* ===================================================
-         VERIFY CHECKOUT SIGNATURE
-      =================================================== */
-
-      const isAuthentic =
-        verifyPaymentSignature(
-
-          razorpay_order_id,
-
-          razorpay_payment_id,
-
-          razorpay_signature
-
-        );
-
-
-      console.log(
-        "Signature valid:",
-        isAuthentic
-      );
-
-
-      if (!isAuthentic) {
-
-        console.error(
-          "❌ INVALID PAYMENT SIGNATURE"
-        );
-
-
-        return res.status(400).json({
-
-          success: false,
-
-          message:
-            "Invalid payment signature",
-
-        });
-
-      }
-
-
-      console.log(
-        "✅ PAYMENT SIGNATURE VERIFIED"
-      );
-
-
-      /* ===================================================
-         FIND LOCAL ORDER
-      =================================================== */
-
-      const order =
-        await Order.findOne({
-
-          "payment.gateway.orderId":
-            razorpay_order_id,
-
-        });
-
-
-      if (!order) {
-
-        console.warn(
-          "⚠️ LOCAL ORDER NOT FOUND DURING VERIFY"
-        );
-
-        console.warn(
-          "Razorpay Order ID:",
-          razorpay_order_id
-        );
-
-
-        /*
-         * Payment may have succeeded before
-         * the local order was created.
-         *
-         * Do not fabricate a local order here.
-         */
-
-        return res.status(200).json({
-
-          success: true,
-
-          verified: true,
-
-          orderFound: false,
-
-          message:
-            "Payment verified, but local order was not found yet.",
-
-          paymentId:
-            razorpay_payment_id,
-
-          orderId:
-            razorpay_order_id,
-
-        });
-
-      }
-
-
-      /* ===================================================
-         AUTHORIZATION
-         
-         Make sure the authenticated user owns
-         this local order.
-      =================================================== */
-
-      if (
-        order.userId?.toString() !==
-        req.user?._id?.toString()
-      ) {
-
-        console.error(
-          "❌ PAYMENT ORDER OWNERSHIP MISMATCH"
-        );
-
-
-        return res.status(403).json({
-
-          success: false,
-
-          message:
-            "You are not authorized to verify this order.",
-
-        });
-
-      }
-
-
-      /* ===================================================
-         UPDATE PAYMENT
-      =================================================== */
-
-      order.payment =
-        order.payment || {};
-
-
-      order.payment.gateway =
-        order.payment.gateway || {};
-
-
-      order.payment.gateway.orderId =
-        razorpay_order_id;
-
-
-      order.payment.gateway.paymentId =
-        razorpay_payment_id;
-
-
-      order.payment.gateway.signature =
-        razorpay_signature;
-
-
-      order.payment.status = "Paid";
-      order.payment.paymentFailureReason = "";
-      order.payment.transactionId = razorpay_payment_id;
-      order.payment.paymentDate = new Date();
-
-      // Keep the order lifecycle in sync with verified payment.
-      // Do not change an order that has already been cancelled or fulfilled.
-      if (order.status === "Pending Payment") {
-        order.status = "Confirmed";
-
-        if (!Array.isArray(order.statusHistory)) {
-          order.statusHistory = [];
-        }
-
-        order.statusHistory.push({
-          status: "Confirmed",
-          date: new Date(),
-          remark: "Razorpay payment verified successfully.",
-        });
-      }
-
-      await order.save();
-
-
-      console.log(
-        "======================================"
-      );
-
-      console.log(
-        "✅ PAYMENT VERIFIED"
-      );
-
-      console.log(
-        "Local Order:",
-        order._id
-      );
-
-      console.log(
-        "Payment Status:",
-        order.payment.status
-      );
-
-      console.log(
-        "======================================"
-      );
-
-
-      /* ===================================================
-         RESPONSE
-      =================================================== */
-
-      return res.status(200).json({
-
-        success: true,
-
-        verified: true,
-
-        orderFound: true,
-
-        message:
-          "Payment verified successfully",
-
-        paymentId:
-          razorpay_payment_id,
-
-        orderId:
-          razorpay_order_id,
-
-        order: {
-
-          id:
-            order._id,
-
-          paymentStatus:
-            order.payment.status,
-
-        },
-
-      });
-
-
-    } catch (error) {
-
-      console.error(
-        "======================================"
-      );
-
-      console.error(
-        "❌ VERIFY PAYMENT ERROR"
-      );
-
-      console.error(
-        error
-      );
-
-      console.error(
-        "======================================"
-      );
-
-
-      return res.status(500).json({
-
+export const verifyPayment = async (req, res) => {
+  try {
+    const {
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    } = req.body || {};
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({
         success: false,
-
-        message:
-          "Payment verification failed",
-
-        error:
-          error.message,
-
+        message: "Missing payment fields",
       });
-
     }
 
-  };
+    const isAuthentic = verifyPaymentSignature(
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    );
+
+    if (!isAuthentic) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment signature",
+      });
+    }
+
+    const order = await Order.findOne({
+      "payment.gateway.orderId": razorpay_order_id,
+    });
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        verified: false,
+        orderFound: false,
+        message: "Local order was not found. Payment requires reconciliation.",
+      });
+    }
+
+    if (order.userId?.toString() !== req.user?._id?.toString()) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to verify this order.",
+      });
+    }
+
+    // Verify the actual payment directly with Razorpay. Checkout signature
+    // validation alone does not establish amount, currency, or captured state.
+    const gatewayPayment = await fetchAndValidateCapturedPayment({
+      paymentId: razorpay_payment_id,
+      razorpayOrderId: razorpay_order_id,
+      expectedAmount: order.pricing?.total,
+    });
+
+    // Re-read and settle inside a MongoDB transaction. This prevents the
+    // checkout verification path from racing a local reservation release.
+    const session = await mongoose.startSession();
+    let outcome = "not_processed";
+    let settledOrder = null;
+    try {
+      await session.withTransaction(async () => {
+        const currentOrder = await Order.findById(order._id).session(session);
+        if (!currentOrder) {
+          outcome = "local_order_missing";
+          return;
+        }
+
+        if (currentOrder.payment?.status === "Paid") {
+          outcome = "already_paid";
+          settledOrder = currentOrder;
+          return;
+        }
+
+        const currentReservationStatus = currentOrder.stock?.reservationStatus || "not_reserved";
+        if (
+          currentOrder.status === "Cancelled" ||
+          currentReservationStatus === "released" ||
+          (currentOrder.status === "Pending Payment" && currentReservationStatus !== "reserved")
+        ) {
+          outcome = "reconciliation_required";
+          return;
+        }
+
+        currentOrder.payment.gateway = currentOrder.payment.gateway || {};
+        currentOrder.payment.gateway.orderId = razorpay_order_id;
+        currentOrder.payment.gateway.paymentId = gatewayPayment.id;
+        currentOrder.payment.gateway.signature = razorpay_signature;
+        currentOrder.payment.status = "Paid";
+        currentOrder.payment.paymentFailureReason = "";
+        currentOrder.payment.transactionId = gatewayPayment.id;
+        currentOrder.payment.paymentDate = gatewayPayment.created_at
+          ? new Date(Number(gatewayPayment.created_at) * 1000)
+          : new Date();
+
+        if (currentOrder.status === "Pending Payment") {
+          currentOrder.status = "Confirmed";
+          if (!Array.isArray(currentOrder.statusHistory)) currentOrder.statusHistory = [];
+          currentOrder.statusHistory.push({
+            status: "Confirmed",
+            date: new Date(),
+            remark: "Razorpay payment captured and amount verified successfully.",
+          });
+        }
+
+        // Claim one-time coupon usage in the same transaction as payment
+        // settlement. $addToSet is idempotent, while the $ne condition prevents
+        // two pending orders from consuming the same user-level coupon.
+        const couponCode = String(currentOrder.couponCode || "").trim().toUpperCase();
+        if (couponCode) {
+          const couponClaim = await Coupon.updateOne(
+            {
+              code: couponCode,
+              usedBy: { $ne: currentOrder.userId },
+            },
+            {
+              $addToSet: { usedBy: currentOrder.userId },
+            },
+            { session }
+          );
+
+          if (couponClaim.modifiedCount !== 1) {
+            outcome = "coupon_reconciliation_required";
+            return;
+          }
+        }
+
+        await currentOrder.save({ session });
+        settledOrder = currentOrder;
+        outcome = "marked_paid";
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    if (outcome === "reconciliation_required" || outcome === "local_order_missing" || outcome === "coupon_reconciliation_required") {
+      console.error("[payment-reconciliation] Captured payment requires manual reconciliation", {
+        orderId: String(order._id), razorpay_order_id, razorpay_payment_id, outcome,
+      });
+      return res.status(409).json({
+        success: false,
+        verified: true,
+        reconciliationRequired: true,
+        message: "Razorpay captured the payment, but this order no longer has an active stock reservation. The order has not been confirmed.",
+        paymentId: gatewayPayment.id,
+        orderId: razorpay_order_id,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      verified: true,
+      orderFound: true,
+      message: "Payment verified successfully",
+      paymentId: gatewayPayment.id,
+      orderId: razorpay_order_id,
+      order: {
+        id: order._id,
+        paymentStatus: settledOrder.payment.status,
+        status: settledOrder.status,
+      },
+    });
+  } catch (error) {
+    console.error("[payment-verification] Failed:", error);
+    const clientErrorCodes = new Set([
+      "PAYMENT_IDENTIFIERS_MISSING",
+      "LOCAL_ORDER_AMOUNT_INVALID",
+      "GATEWAY_PAYMENT_NOT_FOUND",
+      "GATEWAY_ORDER_MISMATCH",
+      "GATEWAY_CURRENCY_MISMATCH",
+      "GATEWAY_AMOUNT_MISMATCH",
+      "GATEWAY_PAYMENT_NOT_CAPTURED",
+    ]);
+
+    return res.status(clientErrorCodes.has(error.code) ? 400 : 502).json({
+      success: false,
+      verified: false,
+      message: clientErrorCodes.has(error.code)
+        ? error.message
+        : "Unable to verify payment with Razorpay. Please retry or contact support.",
+      code: error.code || "GATEWAY_VERIFICATION_UNAVAILABLE",
+    });
+  }
+};
 
 
 /* =========================================================

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import Product from "../models/Product.js";
 import Warehouse from "../models/Warehouse.js";
 import WarehouseInventory from "../models/WarehouseInventory.js";
 
@@ -10,18 +11,61 @@ const normalizeItems = (items = []) => {
     const variantSku = String(item.variantSku || "").trim();
     const quantity = Number(item.quantity);
 
-    if (!mongoose.isValidObjectId(productId) || !variantSku || !Number.isInteger(quantity) || quantity <= 0) {
+    if (
+      !mongoose.isValidObjectId(productId) ||
+      !variantSku ||
+      !Number.isSafeInteger(quantity) ||
+      quantity <= 0
+    ) {
       throw new Error("Invalid product, variant SKU, or quantity for warehouse inventory.");
     }
 
     const key = `${productId}:${variantSku}`;
     const existing = grouped.get(key);
-    if (existing) existing.quantity += quantity;
-    else grouped.set(key, { productId, variantSku, quantity });
+    if (existing) {
+      existing.quantity += quantity;
+      if (!Number.isSafeInteger(existing.quantity)) {
+        throw new Error("The combined item quantity is invalid.");
+      }
+    } else {
+      grouped.set(key, { productId, variantSku, quantity });
+    }
   }
 
   if (!grouped.size) throw new Error("The order contains no valid inventory items.");
   return [...grouped.values()];
+};
+
+/**
+ * Confirms every requested SKU belongs to its supplied Product and is active.
+ * Product.variants[].sku and Product.variants[].isActive are the catalogue fields.
+ */
+const validateProductVariants = async (items, session) => {
+  const productIds = [...new Set(items.map((item) => item.productId))];
+  const products = await Product.find({ _id: { $in: productIds } })
+    .select("variants.sku variants.isActive")
+    .session(session);
+
+  const productById = new Map(products.map((product) => [String(product._id), product]));
+
+  for (const item of items) {
+    const product = productById.get(item.productId);
+    if (!product) {
+      throw new Error(`Product ${item.productId} was not found.`);
+    }
+
+    const variant = product.variants.find(
+      (candidate) => String(candidate.sku || "").trim() === item.variantSku,
+    );
+
+    if (!variant) {
+      throw new Error(`SKU ${item.variantSku} does not belong to product ${item.productId}.`);
+    }
+
+    if (variant.isActive === false) {
+      throw new Error(`SKU ${item.variantSku} is inactive and cannot be ordered.`);
+    }
+  }
 };
 
 /**
@@ -35,6 +79,8 @@ export const reserveWarehouseInventory = async ({ items, postalCode, session }) 
   if (!/^[1-9][0-9]{5}$/.test(pin)) throw new Error("A valid delivery PIN code is required.");
 
   const normalizedItems = normalizeItems(items);
+  await validateProductVariants(normalizedItems, session);
+
   const warehouses = await Warehouse.find({
     isActive: true,
     serviceablePincodes: pin,
@@ -52,11 +98,15 @@ export const reserveWarehouseInventory = async ({ items, postalCode, session }) 
 
     const canFulfilAll = normalizedItems.every((item) => {
       const row = inventoryByKey.get(`${item.productId}:${item.variantSku}`);
-      return row && Number(row.stock) - Number(row.reservedStock || 0) >= item.quantity;
+      const stock = Number(row?.stock);
+      const reservedStock = Number(row?.reservedStock ?? 0);
+      return row && Number.isSafeInteger(stock) && Number.isSafeInteger(reservedStock) &&
+        stock >= 0 && reservedStock >= 0 && reservedStock <= stock &&
+        stock - reservedStock >= item.quantity;
     });
     if (!canFulfilAll) continue;
 
-    // Conditional updates protect against concurrent reservations.
+    // Conditional updates protect against concurrent reservations and invalid legacy rows.
     for (const item of normalizedItems) {
       const result = await WarehouseInventory.updateOne(
         {
@@ -64,9 +114,15 @@ export const reserveWarehouseInventory = async ({ items, postalCode, session }) 
           productId: item.productId,
           variantSku: item.variantSku,
           $expr: {
-            $gte: [
-              { $subtract: ["$stock", { $ifNull: ["$reservedStock", 0] }] },
-              item.quantity,
+            $and: [
+              { $gte: ["$stock", item.quantity] },
+              { $gte: [{ $ifNull: ["$reservedStock", 0] }, 0] },
+              {
+                $gte: [
+                  { $subtract: ["$stock", { $ifNull: ["$reservedStock", 0] }] },
+                  item.quantity,
+                ],
+              },
             ],
           },
         },

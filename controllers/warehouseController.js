@@ -63,6 +63,7 @@ export const createWarehouse = async (req, res) => {
     const {
       name,
       code,
+      imageUrl = "",
       contactPerson,
       phone,
       address,
@@ -149,6 +150,7 @@ export const createWarehouse = async (req, res) => {
             {
               name: name.trim(),
               code: normalizedCode,
+              imageUrl: typeof imageUrl === "string" ? imageUrl.trim() : "",
               contactPerson: contactPerson?.trim() || "",
               phone: phone?.trim() || "",
               address: address.trim(),
@@ -209,6 +211,7 @@ export const updateWarehouse = async (req, res) => {
     const allowedFields = [
       "name",
       "code",
+      "imageUrl",
       "contactPerson",
       "phone",
       "address",
@@ -239,6 +242,17 @@ export const updateWarehouse = async (req, res) => {
       }
 
       updates.serviceablePincodes = pinResult.pincodes;
+    }
+
+    if (updates.imageUrl !== undefined) {
+      if (typeof updates.imageUrl !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Image URL must be a valid string",
+        });
+      }
+
+      updates.imageUrl = updates.imageUrl.trim();
     }
 
     if (updates.name !== undefined) {
